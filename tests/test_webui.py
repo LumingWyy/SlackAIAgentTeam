@@ -2706,3 +2706,283 @@ agents:
     assert good_status == 200
     assert good_json["task"]["state"] == "canceled"
     assert canceled_calls == [("task-alice-1", f"Bearer {alice_token}")]
+
+
+def test_setup_gateway_acl_and_required_inputs_forms_and_i18n():
+    """Setup tab renders external_callers, trusted_caller_bots & required_inputs forms in zh/ja/en."""
+    html = webui.INDEX_HTML
+    for key in (
+        "req.title",
+        "req.none",
+        "req.edit",
+        "req.hint",
+        "req.presets",
+        "acl.title",
+        "acl.sub",
+        "acl.readonly",
+        "acl.ext.title",
+        "acl.ext.sub",
+        "acl.ext.add",
+        "acl.ext.empty",
+        "acl.ext.id",
+        "acl.ext.desc",
+        "acl.ext.tok",
+        "acl.ext.tokset",
+        "acl.ext.tokunset",
+        "acl.ext.tokph",
+        "acl.ext.gen",
+        "acl.ext.gendone",
+        "acl.bot.title",
+        "acl.bot.sub",
+        "acl.bot.add",
+        "acl.bot.empty",
+        "acl.bot.id",
+        "acl.bot.rounds",
+        "acl.agents.lbl",
+        "acl.agents.all",
+        "acl.del",
+        "acl.save",
+        "acl.saved",
+        "acl.tokrestart",
+        "acl.gentitle",
+        "acl.copied",
+    ):
+        assert html.count(f"'{key}':") >= 3, f"missing i18n key {key}"
+    assert 'id="card-gateway-acl"' in html
+    assert 'id="cfg-ext-callers"' in html
+    assert 'id="cfg-caller-bots"' in html
+    assert 'id="gw-gen-tokens"' in html
+    assert 'id="btn-save-gw-acl"' in html
+    assert 'id="new-req-inputs"' in html
+    assert 'id="new-req-presets"' in html
+    assert "function reqInputsEditorHtml" in html
+    assert "function saveReqInputs" in html
+    assert "function renderGatewayAclEditor" in html
+    assert "function saveGatewayAcl" in html
+    assert "/api/gateway-config" in html
+    assert "/required_inputs" in html
+
+
+def test_save_required_inputs_and_gateway_acl_with_token_generation_and_authz(
+    tmp_path, monkeypatch
+):
+    import json as _json
+    import stat
+
+    from control_auth import ControlAuthenticator
+    from slack_agent_team.config.loader import load_agents_config
+    from slack_agent_team.gateway.auth import GatewayAuthenticator
+
+    target = tmp_path / "agents.yaml"
+    env_file = tmp_path / ".env"
+    alice_token = "alice-" + ("a" * 36)
+    bob_token = "bob---" + ("b" * 36)
+    admin_token = "admin-" + ("z" * 36)
+    explicit_ci_tok = "ghci_" + ("x" * 28)
+
+    target.write_text(
+        """
+access:
+  admins: [U01ADMIN]
+defaults:
+  required_inputs: [repo_url]
+agents:
+  - name: alice_dev
+    owner: U01ALICE
+    persona: alice developer
+  - name: bob_rev
+    owner: U01BOB
+    persona: bob reviewer
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    env_file.write_text(
+        f"SLACK_AGENT_CONTROL_TOKEN_U01ALICE={alice_token}\n"
+        f"SLACK_AGENT_CONTROL_TOKEN_U01BOB={bob_token}\n"
+        f"SLACK_AGENT_CONTROL_TOKEN_U01ADMIN={admin_token}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(webui, "AGENTS_YAML", target)
+    monkeypatch.setattr(webui, "ENV_FILE", env_file)
+    reloads: list[str] = []
+
+    async def h_up_reload(req):
+        reloads.append(req.headers.get("Authorization", ""))
+        return webui.web.json_response({"ok": True, "added": [], "updated": ["alice_dev"]})
+
+    async def scenario():
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        upstream = web.Application()
+        upstream.router.add_post("/reload", h_up_reload)
+        async with TestServer(upstream) as srv:
+            monkeypatch.setattr(webui, "ADMIN_BASE", str(srv.make_url("")))
+            async with TestClient(TestServer(webui.make_app())) as client:
+                alice_hdr = {"Authorization": f"Bearer {alice_token}"}
+                admin_hdr = {"Authorization": f"Bearer {admin_token}"}
+
+                # 1. Alice sees defaults-inherited required_inputs and read-only ACL flag
+                alice_state0 = await (await client.get("/api/state", headers=alice_hdr)).json()
+                assert alice_state0["can_edit_gateway_acl"] is False
+                assert alice_state0["agents"][0]["required_inputs"] == ["repo_url"]
+                assert alice_state0["agents"][0]["required_inputs_explicit"] == []
+
+                # 2. Alice updates required_inputs on her own agent and creates a new agent with required_inputs
+                upd_ok = await (
+                    await client.post(
+                        "/api/agents/alice_dev/required_inputs",
+                        headers=alice_hdr,
+                        json={"required_inputs": "pr_url, head_sha, pr_url"},
+                    )
+                ).json()
+                assert upd_ok["ok"] is True
+                assert upd_ok["required_inputs"] == ["pr_url", "head_sha"]
+
+                bad_req = await client.post(
+                    "/api/agents/alice_dev/required_inputs",
+                    headers=alice_hdr,
+                    json={"required_inputs": ["123-bad!"]},
+                )
+                assert bad_req.status == 400
+
+                forbid_bob = await client.post(
+                    "/api/agents/bob_rev/required_inputs",
+                    headers=alice_hdr,
+                    json={"required_inputs": ["pr_url"]},
+                )
+                assert forbid_bob.status == 403
+
+                new_ag = await (
+                    await client.post(
+                        "/api/agents",
+                        headers=admin_hdr,
+                        json={
+                            "name": "alice_qa",
+                            "owner": "U01ALICE",
+                            "persona": "QA verifier",
+                            "required_inputs": ["issue_url", "artifact"],
+                        },
+                    )
+                ).json()
+                assert new_ag["ok"] is True
+
+                # 3. Non-node-controlling owner cannot modify node-global gateway ACLs
+                alice_acl_resp = await client.post(
+                    "/api/gateway-config",
+                    headers=alice_hdr,
+                    json={"external_callers": [], "trusted_caller_bots": []},
+                )
+                assert alice_acl_resp.status == 403
+
+                # 4. Admin validates errors then persists external_callers + generated/explicit tokens + caller bots
+                for bad_payload in (
+                    {"external_callers": [{"caller_id": "bad id!", "allowed_agents": []}]},
+                    {"external_callers": [{"caller_id": "dash-id", "generate_token": True}]},
+                    {"external_callers": [{"caller_id": "short_tok", "token": "too_short"}]},
+                    {"trusted_caller_bots": [{"bot_id": "U01NOTABOT", "max_rounds_per_thread": 4}]},
+                    {"trusted_caller_bots": [{"bot_id": "B01OKBOT", "max_rounds_per_thread": 99}]},
+                ):
+                    r_bad = await client.post(
+                        "/api/gateway-config", headers=admin_hdr, json=bad_payload
+                    )
+                    assert r_bad.status == 400, f"expected 400 for {bad_payload}"
+
+                save_acl = await (
+                    await client.post(
+                        "/api/gateway-config",
+                        headers=admin_hdr,
+                        json={
+                            "external_callers": [
+                                {
+                                    "caller_id": "Cursor_IDE",
+                                    "description": "Cursor MCP",
+                                    "allowed_agents": ["alice_dev", "alice_qa"],
+                                    "generate_token": True,
+                                },
+                                {
+                                    "caller_id": "github_ci",
+                                    "description": "GitHub Actions A2A",
+                                    "allowed_agents": [],
+                                    "token": explicit_ci_tok,
+                                },
+                            ],
+                            "trusted_caller_bots": [
+                                {
+                                    "bot_id": "B01EXTPM",
+                                    "allowed_agents": ["alice_dev"],
+                                    "max_rounds_per_thread": 6,
+                                }
+                            ],
+                        },
+                    )
+                ).json()
+                assert save_acl["ok"] is True
+                assert save_acl["token_restart_hint"] is True
+                gen_tok = save_acl["generated_tokens"]["cursor_ide"]
+                assert gen_tok.startswith("sat_") and len(gen_tok) >= 28
+
+                # 5. GET /api/state reports token_set=True without leaking secret values
+                admin_state = await (await client.get("/api/state", headers=admin_hdr)).json()
+                raw_state_dump = _json.dumps(admin_state)
+                assert gen_tok not in raw_state_dump
+                assert explicit_ci_tok not in raw_state_dump
+                assert admin_state["can_edit_gateway_acl"] is True
+                ext_by_id = {c["caller_id"]: c for c in admin_state["external_callers"]}
+                assert ext_by_id["cursor_ide"]["token_set"] is True
+                assert ext_by_id["cursor_ide"]["allowed_agents"] == ["alice_dev", "alice_qa"]
+                assert ext_by_id["github_ci"]["token_set"] is True
+                assert admin_state["trusted_caller_bots"] == [
+                    {
+                        "bot_id": "B01EXTPM",
+                        "allowed_agents": ["alice_dev"],
+                        "max_rounds_per_thread": 6,
+                    }
+                ]
+                return gen_tok
+
+    gen_tok = asyncio.run(scenario())
+    assert len(reloads) >= 3
+
+    # .env written with 0o600 and compatible with GatewayAuthenticator
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    parsed_env = webui.read_env_file()
+    assert parsed_env["SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE"] == gen_tok
+    assert parsed_env["SLACK_AGENT_CALLER_TOKEN_GITHUB_CI"] == explicit_ci_tok
+
+    # Reloaded agents.yaml parses cleanly via config_loader & GatewayAuthenticator
+    raw_yaml = webui.read_yaml()
+    for idx, ag in enumerate(raw_yaml["agents"]):
+        b_env = f"DUMMY_BOT_{idx}"
+        a_env = f"DUMMY_APP_{idx}"
+        ag["bot_token_env"] = b_env
+        ag["app_token_env"] = a_env
+        monkeypatch.setenv(b_env, f"xoxb-dummy-token-value-{idx}")
+        monkeypatch.setenv(a_env, f"xapp-dummy-token-value-{idx}")
+    target.write_text(webui.yaml.safe_dump(raw_yaml, sort_keys=False), encoding="utf-8")
+    agents_cfg, gcfg = load_agents_config(str(target))
+    by_name = {a.name: a for a in agents_cfg}
+    assert by_name["alice_dev"].required_inputs == ("pr_url", "head_sha")
+    assert by_name["alice_qa"].required_inputs == ("issue_url", "artifact")
+    assert set(gcfg.external_callers.keys()) == {"cursor_ide", "github_ci"}
+    assert gcfg.trusted_caller_bots["B01EXTPM"].max_rounds_per_thread == 6
+
+    ctrl = ControlAuthenticator.from_environment(
+        owner_user_ids={"U01ALICE", "U01BOB"},
+        admin_user_ids={"U01ADMIN"},
+        required=True,
+        environ=parsed_env,
+    )
+    gw_auth = GatewayAuthenticator.from_environment(
+        ctrl,
+        caller_policies=gcfg.external_callers,
+        environ=parsed_env,
+    )
+    p_cursor = gw_auth.authenticate(f"Bearer {gen_tok}")
+    assert p_cursor is not None and p_cursor.caller_id == "cursor_ide"
+    assert p_cursor.can_invoke("alice_dev") is True
+    assert p_cursor.can_invoke("bob_rev") is False
+    p_ci = gw_auth.authenticate(f"Bearer {explicit_ci_tok}")
+    assert p_ci is not None and p_ci.caller_id == "github_ci"
+    assert p_ci.can_invoke("bob_rev") is True

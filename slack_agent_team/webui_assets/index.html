@@ -246,6 +246,27 @@ a:hover{text-decoration-color:var(--accent)}
 .gw-actions{display:flex;align-items:center;gap:8px}
 .gw-actions .state{white-space:nowrap}
 
+/* setup: required_inputs & gateway ACL visual forms */
+.reqrow{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;padding:10px 0 4px;border-top:1px dashed var(--line)}
+.reqedit{margin-top:8px;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--bg)}
+.req-presets{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px}
+.req-preset{appearance:none;font-family:var(--mono);font-size:.69rem;padding:2px 9px;border-radius:var(--pill);
+  border:1px solid var(--line-2);background:var(--surface);color:var(--muted);cursor:pointer}
+.req-preset:hover{color:var(--ink)}
+.req-preset.on{background:var(--accent-wash);border-color:color-mix(in oklch,var(--accent) 40%,var(--line));color:var(--accent-ink);font-weight:500}
+.acl-block{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
+.acl-list{display:grid;gap:10px;margin:10px 0}
+.acl-row{padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--bg)}
+.acl-grid{display:grid;grid-template-columns:minmax(140px,1fr) minmax(180px,1.5fr) auto;gap:10px;align-items:end}
+.acl-agents{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px}
+.acl-agbtn{appearance:none;font-family:var(--mono);font-size:.7rem;padding:3px 9px;border-radius:var(--pill);
+  border:1px solid var(--line-2);background:var(--surface);color:var(--muted);cursor:pointer}
+.acl-agbtn.on{background:var(--accent-wash);border-color:color-mix(in oklch,var(--accent) 40%,var(--line));color:var(--accent-ink);font-weight:500}
+.acl-tokrow{display:grid;grid-template-columns:auto minmax(180px,1fr) auto;gap:8px;align-items:center;margin-top:10px}
+.gen-tok-box{margin-top:12px;padding:10px 12px;border-radius:var(--r);border:1px solid color-mix(in oklch,var(--good) 40%,var(--line));
+  background:color-mix(in oklch,var(--good) 9%,transparent);font-family:var(--mono);font-size:.74rem}
+.gen-tok-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px}
+
 /* tracked issues */
 .irow{display:grid;grid-template-columns:auto 1fr auto auto;gap:14px;align-items:center;padding:9px 2px;
   border-top:1px solid var(--line);font-size:.88rem}
@@ -580,6 +601,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:var(--r-lg);
   .irow{grid-template-columns:auto 1fr}.irow .iasg,.irow .ilabel{grid-column:2}
   .worktree-row,.gw-row{grid-template-columns:1fr}.worktree-actions,.gw-actions{justify-content:space-between}
   .gw-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .acl-grid,.acl-tokrow{grid-template-columns:1fr}
   .quota-list{grid-template-columns:1fr}.quota-metrics{grid-template-columns:repeat(2,1fr)}
   .guide-hero{grid-template-columns:1fr}.guide-hero .sub,.guide-boundary{grid-column:1;grid-row:auto}
   .guide-hero .sub{margin-top:0}
@@ -907,6 +929,16 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:var(--r-lg);
       <div style="margin-top:14px">
         <label class="sw"><input type="checkbox" id="new-auto-routing"> <span data-i18n="sw.autoroute">按任务难度自动切换模型与推理强度</span></label>
       </div>
+      <span class="lbl" style="display:block;margin:16px 0 6px" data-i18n="req.title">输入契约 (required_inputs)</span>
+      <div class="hint" data-i18n="req.hint">零 Token 前置校验必填字段（逗号分隔，如 pr_url, head_sha）；缺失时直接返回结构化错误，不消耗模型额度</div>
+      <input id="new-req-inputs" placeholder="pr_url, head_sha" spellcheck="false" autocomplete="off">
+      <div class="req-presets" id="new-req-presets">
+        <span class="faint" style="font-size:.72rem" data-i18n="req.presets">常用字段：</span>
+        <button type="button" class="req-preset" data-new-req-field="pr_url">pr_url</button>
+        <button type="button" class="req-preset" data-new-req-field="head_sha">head_sha</button>
+        <button type="button" class="req-preset" data-new-req-field="issue_url">issue_url</button>
+        <button type="button" class="req-preset" data-new-req-field="artifact">artifact</button>
+      </div>
       <span class="lbl" style="display:block;margin:16px 0 6px" data-i18n="cfg.card">card（队友接口卡）</span>
       <div class="hint" data-i18n="cfg.cardhint">给队友看的接口卡：何时找我 / handoff 带什么 / 我交付什么 / 什么别找我。留空则用 persona 首行</div>
       <textarea id="new-card" rows="4" placeholder="…" oninput="watchCard(this,'new-card-long')"></textarea>
@@ -915,6 +947,30 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:var(--r-lg);
       <textarea id="new-persona" rows="3" placeholder="…"></textarea>
       <div style="margin-top:16px"><button class="btn solid" onclick="addAgent()" data-i18n="cfg.save">保存</button>
       <span class="msg" id="new-msg"></span></div>
+    </div>
+    <div class="card" id="card-gateway-acl">
+      <div class="head"><span class="nm" data-i18n="acl.title">外部调用白名单（A2A · MCP · Slack Bot）</span></div>
+      <div class="sub" data-i18n="acl.sub" style="margin-top:6px">可视化配置 external_callers 与 trusted_caller_bots；ACL 保存后立即热生效，新写入 .env 的 Bearer 令牌在重启 multi_app 后加载。</div>
+      <div class="hint" id="acl-readonly-hint" style="display:none;margin-top:8px" data-i18n="acl.readonly">仅管理员或单节点全部 agent 的 owner 可修改节点级外部白名单。</div>
+      <div class="acl-block">
+        <div class="head"><span class="lbl" style="font-size:.78rem" data-i18n="acl.ext.title">API / MCP 调用方 (external_callers)</span>
+          <span style="flex:1"></span>
+          <button type="button" class="btn line" id="btn-add-ext-caller" data-gwcfg-action="add-caller" data-i18n="acl.ext.add">+ 新增调用方</button></div>
+        <div class="hint" data-i18n="acl.ext.sub">对应环境变量 SLACK_AGENT_CALLER_TOKEN_&lt;ID&gt;，仅授予 /v1/tasks 与 /mcp 调用权，无控制面权限。</div>
+        <div class="acl-list" id="cfg-ext-callers"></div>
+      </div>
+      <div class="acl-block">
+        <div class="head"><span class="lbl" style="font-size:.78rem" data-i18n="acl.bot.title">Slack 外部协作 Bot (trusted_caller_bots)</span>
+          <span style="flex:1"></span>
+          <button type="button" class="btn line" id="btn-add-caller-bot" data-gwcfg-action="add-bot" data-i18n="acl.bot.add">+ 新增外部 Bot</button></div>
+        <div class="hint" data-i18n="acl.bot.sub">允许指定 Slack Bot ID (B...) 委派任务，强制包裹安全沙箱并限制单线程最大调用轮次。</div>
+        <div class="acl-list" id="cfg-caller-bots"></div>
+      </div>
+      <div id="gw-gen-tokens" class="gen-tok-box" hidden></div>
+      <div style="margin-top:14px">
+        <button type="button" class="btn solid" id="btn-save-gw-acl" data-gwcfg-action="save-acl" data-i18n="acl.save">保存外部调用策略</button>
+        <span class="msg" id="gw-acl-msg"></span>
+      </div>
     </div>
     <div class="card">
       <div class="head"><span class="nm" data-i18n="rules.title">共通チャンネルのルール（テンプレート）</span>
@@ -1113,6 +1169,8 @@ const I18N={
    'quota.turns':'轮次','quota.estimated':'估算',
    'worktree.title':'线程 worktree','worktree.sub':'仅可手动移除 clean、无未推送提交的 worktree','worktree.empty':'没有线程 worktree','worktree.active':'活跃','worktree.remove':'移除','worktree.confirm':'移除该 clean worktree？branch 会保留。','worktree.removed':'worktree 已移除，branch 已保留',
    'gw.title':'外部网关（A2A · MCP · 外部 Bot）','gw.sub':'/.well-known/agent.json · /v1/tasks · /mcp','gw.empty':'暂无外部网关任务记录','gw.f.all':'全部','gw.f.bot':'外部 Bot','gw.f.active':'运行中','gw.k.a2a':'A2A 任务','gw.k.mcp':'MCP 调用','gw.k.bot':'外部 Bot','gw.k.active':'运行中 / 完成','gw.k.failed':'失败 / 取消','gw.k.guards':'拦截 / 幂等','gw.k.avg':'均耗 {ms}','gw.k.dedup':'幂等 {n}','gw.k.preflight':'契约拦截 {n}','gw.k.denied':'权限拦截 {n}','gw.pol.none':'未配置 external_callers 或 trusted_caller_bots（仅本地控制面可调用）','gw.pol.caller':'API/MCP 调用方','gw.pol.bot':'Slack 外部 Bot','gw.pol.all':'全部 agent','gw.pol.rounds':'上限 {n} 轮','gw.st.submitted':'排队中','gw.st.working':'运行中','gw.st.completed':'已完成','gw.st.failed':'失败','gw.st.canceled':'已取消','gw.cancel':'取消','gw.confirm':'确定取消进行中的网关任务 {id}？','gw.canceled':'✓ 已取消外部任务 {id}','gw.dedup':'幂等复用',
+   'req.title':'输入契约 (required_inputs)','req.none':'无强制字段','req.edit':'编辑契约','req.hint':'零 Token 前置校验必填字段（逗号分隔，如 pr_url, head_sha）；缺失时直接返回结构化错误，不消耗模型额度','req.presets':'常用字段：',
+   'acl.title':'外部调用白名单（A2A · MCP · Slack Bot）','acl.sub':'可视化配置 external_callers 与 trusted_caller_bots；ACL 保存后立即热生效，新写入 .env 的 Bearer 令牌在重启 multi_app 后加载。','acl.readonly':'仅管理员或单节点全部 agent 的 owner 可修改节点级外部白名单。','acl.ext.title':'API / MCP 调用方 (external_callers)','acl.ext.sub':'对应环境变量 SLACK_AGENT_CALLER_TOKEN_<ID>，仅授予 /v1/tasks 与 /mcp 调用权，无控制面权限。','acl.ext.add':'+ 新增调用方','acl.ext.empty':'尚未添加 API / MCP 外部调用方','acl.ext.id':'调用方 ID (caller_id)','acl.ext.desc':'备注说明','acl.ext.tok':'Bearer 令牌 (.env)','acl.ext.tokset':'✓ 已配置令牌','acl.ext.tokunset':'未配置令牌','acl.ext.tokph':'输入新令牌（≥24 字符，留空保持不变）','acl.ext.gen':'自动生成令牌','acl.ext.gendone':'✓ 保存时生成新令牌','acl.bot.title':'Slack 外部协作 Bot (trusted_caller_bots)','acl.bot.sub':'允许指定 Slack Bot ID (B...) 委派任务，强制包裹安全沙箱并限制单线程最大调用轮次。','acl.bot.add':'+ 新增外部 Bot','acl.bot.empty':'尚未添加受信任的外部 Slack Bot','acl.bot.id':'Slack Bot ID (B...)','acl.bot.rounds':'单线程最大轮次','acl.agents.lbl':'允许调用的 agent（不选=全部）：','acl.agents.all':'未勾选时默认允许调用全部本地 agent','acl.del':'删除','acl.save':'保存外部调用策略','acl.saved':'✓ 外部调用策略已保存','acl.tokrestart':'新令牌已写入 .env（重启 multi_app 后加载新令牌；ACL 已热更新）','acl.gentitle':'已生成并写入 .env 的新令牌（仅显示一次，请立即复制）：','acl.copied':'令牌已复制',
    'transcript.threads':'转录线程','transcript.messages':'内存消息','transcript.persisted':'持久消息','transcript.memory':'内存','transcript.database':'SQLite','transcript.warm':'完整','transcript.partial':'待补全','transcript.evictions':'淘汰','transcript.backfills':'回填','transcript.calls':'Slack 调用','transcript.failures':'失败',
    'empty.noagents':'没有智能体。请在「构成」添加并启动 multi_app。',
    'st.busy':'运行中','st.idle':'待机','st.off':'未连接','model.def':'既定模型',
@@ -1183,6 +1241,8 @@ const I18N={
    'quota.turns':'ターン','quota.estimated':'推定',
    'worktree.title':'スレッド worktree','worktree.sub':'clean かつ未 push commit のない worktree だけ手動削除できます','worktree.empty':'スレッド worktree はありません','worktree.active':'使用中','worktree.remove':'削除','worktree.confirm':'この clean worktree を削除しますか？branch は保持されます。','worktree.removed':'worktree を削除し、branch を保持しました',
    'gw.title':'外部ゲートウェイ（A2A · MCP · 外部 Bot）','gw.sub':'/.well-known/agent.json · /v1/tasks · /mcp','gw.empty':'外部ゲートウェイのタスク履歴はありません','gw.f.all':'すべて','gw.f.bot':'外部 Bot','gw.f.active':'実行中','gw.k.a2a':'A2A タスク','gw.k.mcp':'MCP 呼出','gw.k.bot':'外部 Bot','gw.k.active':'実行中 / 完了','gw.k.failed':'失敗 / 取消','gw.k.guards':'防御 / 冪等','gw.k.avg':'平均 {ms}','gw.k.dedup':'冪等 {n}','gw.k.preflight':'契約拒否 {n}','gw.k.denied':'権限拒否 {n}','gw.pol.none':'external_callers / trusted_caller_bots 未設定（管理トークンのみ許可）','gw.pol.caller':'API/MCP 呼出元','gw.pol.bot':'Slack 外部 Bot','gw.pol.all':'全 agent','gw.pol.rounds':'上限 {n} 回','gw.st.submitted':'待機中','gw.st.working':'実行中','gw.st.completed':'完了','gw.st.failed':'失敗','gw.st.canceled':'取消済','gw.cancel':'取消','gw.confirm':'実行中の外部タスク {id} をキャンセルしますか？','gw.canceled':'✓ 外部タスク {id} をキャンセルしました','gw.dedup':'冪等再利用',
+   'req.title':'入力契約 (required_inputs)','req.none':'必須項目なし','req.edit':'契約を編集','req.hint':'ゼロトークン事前検証の必須項目（カンマ区切り、例: pr_url, head_sha）。不足時は即座に構造化エラーを返します','req.presets':'プリセット：',
+   'acl.title':'外部呼出ホワイトリスト（A2A · MCP · Slack Bot）','acl.sub':'external_callers と trusted_caller_bots を設定します。ACL は即時反映され、新規 .env トークンは multi_app 再起動後に有効になります。','acl.readonly':'ノード全体の外部ホワイトリストは管理者または全ローカル agent の owner のみ編集できます。','acl.ext.title':'API / MCP 呼出元 (external_callers)','acl.ext.sub':'環境変数 SLACK_AGENT_CALLER_TOKEN_<ID> に対応し、/v1/tasks と /mcp のみを許可します。','acl.ext.add':'+ 呼出元を追加','acl.ext.empty':'API / MCP 外部呼出元は未設定です','acl.ext.id':'呼出元 ID (caller_id)','acl.ext.desc':'説明メモ','acl.ext.tok':'Bearer トークン (.env)','acl.ext.tokset':'✓ 設定済','acl.ext.tokunset':'未設定','acl.ext.tokph':'新しいトークン（24文字以上、空欄で維持）','acl.ext.gen':'自動生成','acl.ext.gendone':'✓ 保存時に新規生成','acl.bot.title':'Slack 外部連携 Bot (trusted_caller_bots)','acl.bot.sub':'指定した Slack Bot ID (B...) からの委任を許可し、サンドボックスとスレッド上限回数を適用します。','acl.bot.add':'+ 外部 Bot を追加','acl.bot.empty':'信頼済み外部 Slack Bot は未設定です','acl.bot.id':'Slack Bot ID (B...)','acl.bot.rounds':'スレッド上限回数','acl.agents.lbl':'許可する agent（未選択=すべて）：','acl.agents.all':'未選択の場合は全ローカル agent を許可','acl.del':'削除','acl.save':'外部呼出ポリシーを保存','acl.saved':'✓ 外部呼出ポリシーを保存しました','acl.tokrestart':'新しいトークンを .env に保存しました（multi_app 再起動で反映、ACL は即時反映済）','acl.gentitle':'生成して .env に保存したトークン（一度のみ表示、コピーしてください）：','acl.copied':'トークンをコピーしました',
    'transcript.threads':'履歴スレッド','transcript.messages':'メモリ内メッセージ','transcript.persisted':'永続メッセージ','transcript.memory':'メモリ','transcript.database':'SQLite','transcript.warm':'完全','transcript.partial':'補完待ち','transcript.evictions':'退避','transcript.backfills':'バックフィル','transcript.calls':'Slack 呼出','transcript.failures':'失敗',
    'empty.noagents':'エージェントがありません。「構成」で追加し multi_app を起動してください。',
    'st.busy':'実行中','st.idle':'待機','st.off':'未接続','model.def':'既定モデル',
@@ -1253,6 +1313,8 @@ const I18N={
    'quota.turns':'turns','quota.estimated':'estimated',
    'worktree.title':'Thread worktrees','worktree.sub':'Only clean worktrees with no unpushed commits can be removed manually','worktree.empty':'No thread worktrees','worktree.active':'active','worktree.remove':'Remove','worktree.confirm':'Remove this clean worktree? Its branch will be retained.','worktree.removed':'Worktree removed; branch retained',
    'gw.title':'External Gateway (A2A · MCP · Caller Bots)','gw.sub':'/.well-known/agent.json · /v1/tasks · /mcp','gw.empty':'No external gateway tasks recorded yet','gw.f.all':'All','gw.f.bot':'Slack Bot','gw.f.active':'Active','gw.k.a2a':'A2A tasks','gw.k.mcp':'MCP calls','gw.k.bot':'Slack bots','gw.k.active':'Active / Done','gw.k.failed':'Failed / Canceled','gw.k.guards':'Guards / Idem','gw.k.avg':'avg {ms}','gw.k.dedup':'idem {n}','gw.k.preflight':'preflight {n}','gw.k.denied':'denied {n}','gw.pol.none':'No external_callers or trusted_caller_bots configured (operator-only)','gw.pol.caller':'API/MCP caller','gw.pol.bot':'Slack bot','gw.pol.all':'all agents','gw.pol.rounds':'max {n} rounds','gw.st.submitted':'Queued','gw.st.working':'Working','gw.st.completed':'Completed','gw.st.failed':'Failed','gw.st.canceled':'Canceled','gw.cancel':'Cancel','gw.confirm':'Cancel in-flight gateway task {id}?','gw.canceled':'✓ Canceled gateway task {id}','gw.dedup':'deduplicated',
+   'req.title':'Input contract (required_inputs)','req.none':'no required fields','req.edit':'Edit contract','req.hint':'Zero-token preflight required fields (comma-separated, e.g. pr_url, head_sha); rejects missing inputs before LLM invocation','req.presets':'Presets:',
+   'acl.title':'External Caller Whitelist (A2A · MCP · Slack Bots)','acl.sub':'Configure external_callers and trusted_caller_bots visually; ACLs hot-reload immediately while new .env Bearer tokens load on multi_app restart.','acl.readonly':'Only an admin or the sole owner of all local agents can edit node-wide external whitelists.','acl.ext.title':'API / MCP Callers (external_callers)','acl.ext.sub':'Paired with SLACK_AGENT_CALLER_TOKEN_<ID>; grants /v1/tasks and /mcp access without operator privileges.','acl.ext.add':'+ Add caller','acl.ext.empty':'No external API / MCP callers configured','acl.ext.id':'Caller ID (caller_id)','acl.ext.desc':'Description','acl.ext.tok':'Bearer token (.env)','acl.ext.tokset':'✓ token set','acl.ext.tokunset':'token unset','acl.ext.tokph':'Paste new token (>=24 chars; blank keeps existing)','acl.ext.gen':'Generate token','acl.ext.gendone':'✓ generate on save','acl.bot.title':'Slack Caller Bots (trusted_caller_bots)','acl.bot.sub':'Allow specific Slack Bot IDs (B...) to delegate tasks with prompt sandboxing and per-thread round caps.','acl.bot.add':'+ Add Slack bot','acl.bot.empty':'No trusted external Slack bots configured','acl.bot.id':'Slack Bot ID (B...)','acl.bot.rounds':'Max rounds / thread','acl.agents.lbl':'Allowed agents (none = all):','acl.agents.all':'Leaving all unchecked allows invoking all local agents','acl.del':'Remove','acl.save':'Save external access policy','acl.saved':'✓ External access policy saved','acl.tokrestart':'New token written to .env (restart multi_app to load new token; ACLs hot-reloaded)','acl.gentitle':'Generated token(s) saved to .env (shown once — copy now):','acl.copied':'Token copied',
    'transcript.threads':'transcript threads','transcript.messages':'memory messages','transcript.persisted':'persisted messages','transcript.memory':'memory','transcript.database':'SQLite','transcript.warm':'complete','transcript.partial':'partial','transcript.evictions':'evictions','transcript.backfills':'backfills','transcript.calls':'Slack calls','transcript.failures':'failures',
    'empty.noagents':'No agents. Add one under Setup and start multi_app.',
    'st.busy':'Running','st.idle':'Idle','st.off':'Offline','model.def':'default model',
@@ -2121,7 +2183,210 @@ async function syncLiveSlack(){
   try{const st=await j('/api/live/state');
     LIVE_SLACK=Object.fromEntries((st.agents||[]).map(a=>[a.name,a.slack||null]));}catch(e){}
 }
+const REQ_PRESET_FIELDS=['pr_url','head_sha','issue_url','artifact'];
+function parseReqTokens(raw){
+  return String(raw||'').split(/[,\s]+/).map(s=>s.trim()).filter(Boolean).filter((v,i,a)=>a.indexOf(v)===i);
+}
+function reqInputsEditorHtml(explicitList,effectiveList){
+  const exp=Array.isArray(explicitList)?explicitList:[];
+  const eff=Array.isArray(effectiveList)?effectiveList:[];
+  const badges=eff.length?eff.map(f=>`<span class="chip">${esc(f)}</span>`).join(''):`<span class="faint" style="font-size:.78rem">${esc(t('req.none'))}</span>`;
+  const presets=REQ_PRESET_FIELDS.map(f=>`<button type="button" class="req-preset${exp.includes(f)?' on':''}" data-action="toggle-req-preset" data-field="${esc(f)}">${esc(f)}</button>`).join('');
+  return `<div class="reqrow">
+      <span class="lbl">${esc(t('req.title'))}</span>
+      <span class="req-badges" style="display:inline-flex;gap:5px;flex-wrap:wrap">${badges}</span>
+      <span style="flex:1"></span>
+      <button class="btn line" type="button" data-action="edit-reqinputs">${esc(t('req.edit'))}</button>
+    </div>
+    <div class="reqedit" hidden>
+      <div class="hint">${esc(t('req.hint'))}</div>
+      <input class="reqinputs-input" value="${esc(exp.join(', '))}" placeholder="pr_url, head_sha" spellcheck="false" autocomplete="off">
+      <div class="req-presets">
+        <span class="faint" style="font-size:.72rem">${esc(t('req.presets'))}</span>
+        ${presets}
+      </div>
+      <div class="rowbtns" style="margin-top:10px">
+        <button class="btn solid" type="button" data-action="save-reqinputs">${esc(t('cfg.save'))}</button>
+        <span class="msg reqinputs-msg"></span>
+      </div>
+    </div>`;
+}
+function toggleReqInputEditor(card){
+  const box=card.querySelector('.reqedit');
+  if(!box)return;
+  box.hidden=!box.hidden;
+  if(!box.hidden){const inp=box.querySelector('.reqinputs-input');if(inp)inp.focus();}
+}
+function syncReqPresetButtons(container,inputEl){
+  if(!container||!inputEl)return;
+  const cur=parseReqTokens(inputEl.value);
+  container.querySelectorAll('.req-preset').forEach(btn=>{
+    const f=btn.dataset.field||btn.dataset.newReqField||'';
+    btn.classList.toggle('on',cur.includes(f));
+  });
+}
+function toggleReqPresetField(inputEl,container,field){
+  if(!inputEl||!field)return;
+  const cur=parseReqTokens(inputEl.value);
+  const idx=cur.indexOf(field);
+  if(idx>=0)cur.splice(idx,1);else cur.push(field);
+  inputEl.value=cur.join(', ');
+  syncReqPresetButtons(container,inputEl);
+}
+async function saveReqInputs(n,card){
+  const m=card.querySelector('.reqinputs-msg'), inp=card.querySelector('.reqinputs-input');
+  if(!m||!inp)return;
+  m.textContent='…';m.className='msg reqinputs-msg';
+  const fields=parseReqTokens(inp.value);
+  const r=await j('/api/agents/'+encodeURIComponent(n)+'/required_inputs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({required_inputs:fields})});
+  if(r.ok){
+    m.className='msg '+(savedLiveOk(r,n)?'ok':'ng');
+    m.textContent=savedMsg(r,n);
+    setTimeout(()=>loadCfg(),650);
+  }else{
+    m.className='msg ng';
+    m.textContent='✕ '+(r.error||t('savefail'));
+  }
+}
+
+let CFG_AGENT_NAMES=[], CFG_CAN_EDIT_ACL=true, CFG_EXT_CALLERS=[], CFG_CALLER_BOTS=[];
+function renderAgentCheckPills(selected,disabled){
+  const sel=Array.isArray(selected)?selected:[];
+  return CFG_AGENT_NAMES.map(ag=>`<button type="button" class="acl-agbtn${sel.includes(ag)?' on':''}" data-gwcfg-agent="${esc(ag)}" ${disabled?'disabled':''}>${esc(ag)}</button>`).join('');
+}
+function renderExtCallersList(){
+  const root=$('#cfg-ext-callers');
+  if(!root)return;
+  if(!CFG_EXT_CALLERS.length){
+    root.innerHTML=`<div class="empty">${esc(t('acl.ext.empty'))}</div>`;
+    return;
+  }
+  const dis=!CFG_CAN_EDIT_ACL;
+  root.innerHTML=CFG_EXT_CALLERS.map((c,idx)=>{
+    const tokBadge=c.token_set?`<span class="state idle">${esc(t('acl.ext.tokset'))}</span>`:`<span class="state off">${esc(t('acl.ext.tokunset'))}</span>`;
+    const genOn=!!c.generate_token;
+    return `<div class="acl-row" data-ext-idx="${idx}">
+      <div class="acl-grid">
+        <div><span class="lbl">${esc(t('acl.ext.id'))}</span>
+          <input class="acl-cid" value="${esc(c.caller_id||'')}" placeholder="orchestrator" spellcheck="false" autocomplete="off" ${dis?'disabled':''}></div>
+        <div><span class="lbl">${esc(t('acl.ext.desc'))}</span>
+          <input class="acl-desc" value="${esc(c.description||'')}" placeholder="Cursor / CI Orchestrator" ${dis?'disabled':''}></div>
+        <div>${dis?'':`<button type="button" class="btn text" data-gwcfg-action="del-caller" data-idx="${idx}">${esc(t('acl.del'))}</button>`}</div>
+      </div>
+      <div class="acl-tokrow">
+        ${tokBadge}
+        <input type="password" class="acl-tok" value="${esc(c.token||'')}" placeholder="${esc(t('acl.ext.tokph'))}" autocomplete="new-password" ${dis||genOn?'disabled':''}>
+        ${dis?'':`<button type="button" class="btn ${genOn?'solid':'line'}" data-gwcfg-action="gen-token" data-idx="${idx}">${esc(genOn?t('acl.ext.gendone'):t('acl.ext.gen'))}</button>`}
+      </div>
+      <div class="acl-agents" title="${esc(t('acl.agents.all'))}">
+        <span class="faint" style="font-size:.72rem">${esc(t('acl.agents.lbl'))}</span>
+        ${renderAgentCheckPills(c.allowed_agents||[],dis)}
+      </div>
+    </div>`;
+  }).join('');
+}
+function renderCallerBotsList(){
+  const root=$('#cfg-caller-bots');
+  if(!root)return;
+  if(!CFG_CALLER_BOTS.length){
+    root.innerHTML=`<div class="empty">${esc(t('acl.bot.empty'))}</div>`;
+    return;
+  }
+  const dis=!CFG_CAN_EDIT_ACL;
+  root.innerHTML=CFG_CALLER_BOTS.map((b,idx)=>`<div class="acl-row" data-bot-idx="${idx}">
+      <div class="acl-grid">
+        <div><span class="lbl">${esc(t('acl.bot.id'))}</span>
+          <input class="acl-bid" value="${esc(b.bot_id||'')}" placeholder="B0123456789" spellcheck="false" autocomplete="off" ${dis?'disabled':''}></div>
+        <div><span class="lbl">${esc(t('acl.bot.rounds'))}</span>
+          <input type="number" min="1" max="50" class="acl-rounds" value="${esc(b.max_rounds_per_thread||4)}" ${dis?'disabled':''}></div>
+        <div>${dis?'':`<button type="button" class="btn text" data-gwcfg-action="del-bot" data-idx="${idx}">${esc(t('acl.del'))}</button>`}</div>
+      </div>
+      <div class="acl-agents" title="${esc(t('acl.agents.all'))}">
+        <span class="faint" style="font-size:.72rem">${esc(t('acl.agents.lbl'))}</span>
+        ${renderAgentCheckPills(b.allowed_agents||[],dis)}
+      </div>
+    </div>`).join('');
+}
+function syncAclDomToState(){
+  document.querySelectorAll('#cfg-ext-callers .acl-row').forEach(row=>{
+    const idx=Number(row.dataset.extIdx);
+    const item=CFG_EXT_CALLERS[idx];
+    if(!item)return;
+    const cidEl=row.querySelector('.acl-cid'), descEl=row.querySelector('.acl-desc'), tokEl=row.querySelector('.acl-tok');
+    if(cidEl)item.caller_id=cidEl.value.trim();
+    if(descEl)item.description=descEl.value.trim();
+    if(tokEl&&!item.generate_token)item.token=tokEl.value.trim();
+    item.allowed_agents=[...row.querySelectorAll('.acl-agbtn.on')].map(b=>b.dataset.gwcfgAgent).filter(Boolean);
+  });
+  document.querySelectorAll('#cfg-caller-bots .acl-row').forEach(row=>{
+    const idx=Number(row.dataset.botIdx);
+    const item=CFG_CALLER_BOTS[idx];
+    if(!item)return;
+    const bidEl=row.querySelector('.acl-bid'), rEl=row.querySelector('.acl-rounds');
+    if(bidEl)item.bot_id=bidEl.value.trim();
+    if(rEl)item.max_rounds_per_thread=Math.max(1,Math.min(50,Number(rEl.value)||4));
+    item.allowed_agents=[...row.querySelectorAll('.acl-agbtn.on')].map(b=>b.dataset.gwcfgAgent).filter(Boolean);
+  });
+}
+function renderGatewayAclEditor(st){
+  CFG_AGENT_NAMES=(st.agents||[]).map(a=>a.name).filter(Boolean);
+  CFG_CAN_EDIT_ACL=st.can_edit_gateway_acl!==false;
+  CFG_EXT_CALLERS=(st.external_callers||[]).map(x=>Object.assign({token:'',generate_token:false},x));
+  CFG_CALLER_BOTS=(st.trusted_caller_bots||[]).map(x=>Object.assign({},x));
+  const roHint=$('#acl-readonly-hint'), addC=$('#btn-add-ext-caller'), addB=$('#btn-add-caller-bot'), saveBtn=$('#btn-save-gw-acl');
+  if(roHint)roHint.style.display=CFG_CAN_EDIT_ACL?'none':'block';
+  if(addC)addC.disabled=!CFG_CAN_EDIT_ACL;
+  if(addB)addB.disabled=!CFG_CAN_EDIT_ACL;
+  if(saveBtn)saveBtn.disabled=!CFG_CAN_EDIT_ACL;
+  renderExtCallersList();
+  renderCallerBotsList();
+}
+async function saveGatewayAcl(){
+  if(!CFG_CAN_EDIT_ACL)return;
+  syncAclDomToState();
+  const m=$('#gw-acl-msg'), genBox=$('#gw-gen-tokens');
+  m.className='msg';m.textContent='…';
+  if(genBox){genBox.hidden=true;genBox.innerHTML='';}
+  const payload={
+    external_callers:CFG_EXT_CALLERS.map(c=>({
+      caller_id:c.caller_id,
+      description:c.description,
+      allowed_agents:c.allowed_agents||[],
+      token:c.token||'',
+      generate_token:!!c.generate_token
+    })),
+    trusted_caller_bots:CFG_CALLER_BOTS.map(b=>({
+      bot_id:b.bot_id,
+      max_rounds_per_thread:b.max_rounds_per_thread||4,
+      allowed_agents:b.allowed_agents||[]
+    }))
+  };
+  let r;
+  try{r=await j('/api/gateway-config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});}
+  catch(e){r={ok:false,error:String(e)};}
+  if(!r.ok){
+    m.className='msg ng';
+    m.textContent='✕ '+(r.error||t('savefail'));
+    return;
+  }
+  m.className='msg ok';
+  m.textContent=r.token_restart_hint?(t('acl.saved')+' · '+t('acl.tokrestart')):(t('acl.saved')+' ('+savedMsg(r,'')+')');
+  renderGatewayAclEditor({agents:CFG_AGENT_NAMES.map(n=>({name:n})),can_edit_gateway_acl:true,external_callers:r.external_callers||[],trusted_caller_bots:r.trusted_caller_bots||[]});
+  const gen=r.generated_tokens||{};
+  const genKeys=Object.keys(gen);
+  if(genBox&&genKeys.length){
+    genBox.hidden=false;
+    genBox.innerHTML=`<div><b>${esc(t('acl.gentitle'))}</b></div>`+genKeys.map(cid=>{
+      const envName='SLACK_AGENT_CALLER_TOKEN_'+cid.toUpperCase();
+      const val=String(gen[cid]||'');
+      return `<div class="gen-tok-line"><span>${esc(envName)}=<code>${esc(val)}</code></span>
+        <button type="button" class="btn line" data-copy-tok="${esc(val)}">${esc(t('rules.copy'))}</button></div>`;
+    }).join('');
+  }
+}
+
 async function loadCfg(){loadRules();const [st]=await Promise.all([j('/api/state'),syncLiveSlack()]);
+  renderGatewayAclEditor(st);
   $('#agents').innerHTML=st.agents.map(a=>`
   <div class="card" data-agent="${esc(a.name)}">
     <div class="head">
@@ -2141,6 +2406,7 @@ async function loadCfg(){loadRules();const [st]=await Promise.all([j('/api/state
       <button class="btn line" data-action="edit-workspace">${t('ws.setup')}</button>
     </div>
     ${workspaceEditor(a.workspace,a.github_repo_explicit,a.github_repo)}
+    ${reqInputsEditorHtml(a.required_inputs_explicit,a.required_inputs)}
     <div class="persona">
       <div>${cardPreview(a)}</div>
       <button class="btn text" style="padding-left:0" data-action="edit-persona">✎ ${t('cfg.editpersona')}</button>
@@ -2399,12 +2665,40 @@ async function saveTokens(n,card){const m=card.querySelector('.token-msg');m.tex
   if(r.ok){m.className='msg ok';m.textContent=t('saved')+' ('+(r.bot_detail||'')+')';loadCfg();}
   else{m.className='msg ng';m.textContent='✕ '+(r.error||'')+' bot='+(r.bot_detail||'-')+' app='+(r.app_detail||'-');}}
 async function addAgent(){const m=$('#new-msg');const nm=($('#new-name').value||'').trim();
-  const arEl=$('#new-auto-routing');
+  const arEl=$('#new-auto-routing'), reqEl=$('#new-req-inputs');
+  const reqFields=reqEl?parseReqTokens(reqEl.value):[];
   const r=await j('/api/agents',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({name:nm,optional:true,runtime:NEWRT,auto_routing:!!(arEl&&arEl.checked),persona:$('#new-persona').value,card:$('#new-card').value,workspace:$('#new-ws').value})});
-  if(r.ok){m.className='msg '+(savedLiveOk(r,nm)?'ok':'ng');m.textContent=savedMsg(r,nm);loadCfg();}else{m.className='msg ng';m.textContent='✕ '+(r.error||t('savefail'));}}
+    body:JSON.stringify({name:nm,optional:true,runtime:NEWRT,auto_routing:!!(arEl&&arEl.checked),required_inputs:reqFields,persona:$('#new-persona').value,card:$('#new-card').value,workspace:$('#new-ws').value})});
+  if(r.ok){if(reqEl){reqEl.value='';syncReqPresetButtons($('#new-req-presets'),reqEl);}m.className='msg '+(savedLiveOk(r,nm)?'ok':'ng');m.textContent=savedMsg(r,nm);loadCfg();}else{m.className='msg ng';m.textContent='✕ '+(r.error||t('savefail'));}}
 
 document.addEventListener('click',event=>{
+  const newPre=event.target.closest&&event.target.closest('[data-new-req-field]');
+  if(newPre){
+    toggleReqPresetField($('#new-req-inputs'),$('#new-req-presets'),newPre.dataset.newReqField||'');
+    return;
+  }
+  const copyTok=event.target.closest&&event.target.closest('[data-copy-tok]');
+  if(copyTok){
+    navigator.clipboard.writeText(copyTok.dataset.copyTok||'');
+    toast(t('acl.copied'));
+    return;
+  }
+  const agToggle=event.target.closest&&event.target.closest('[data-gwcfg-agent]');
+  if(agToggle){
+    if(!agToggle.disabled)agToggle.classList.toggle('on');
+    return;
+  }
+  const gwAct=event.target.closest&&event.target.closest('[data-gwcfg-action]');
+  if(gwAct){
+    const act=gwAct.dataset.gwcfgAction;
+    if(act==='add-caller'){syncAclDomToState();CFG_EXT_CALLERS.push({caller_id:'',description:'',allowed_agents:[],token:'',token_set:false,generate_token:false});renderExtCallersList();}
+    else if(act==='del-caller'){syncAclDomToState();CFG_EXT_CALLERS.splice(Number(gwAct.dataset.idx),1);renderExtCallersList();}
+    else if(act==='gen-token'){syncAclDomToState();const it=CFG_EXT_CALLERS[Number(gwAct.dataset.idx)];if(it){it.generate_token=!it.generate_token;renderExtCallersList();}}
+    else if(act==='add-bot'){syncAclDomToState();CFG_CALLER_BOTS.push({bot_id:'',max_rounds_per_thread:4,allowed_agents:[]});renderCallerBotsList();}
+    else if(act==='del-bot'){syncAclDomToState();CFG_CALLER_BOTS.splice(Number(gwAct.dataset.idx),1);renderCallerBotsList();}
+    else if(act==='save-acl'){saveGatewayAcl();}
+    return;
+  }
   const control=event.target.closest&&event.target.closest('[data-action]');
   const root=control&&control.closest('[data-agent]');
   if(!control||!root)return;
@@ -2418,6 +2712,9 @@ document.addEventListener('click',event=>{
   else if(action==='model-cancel')cancelModel(n,root);
   else if(action==='setup')toggle(n,root);
   else if(action==='edit-persona')editP(root);
+  else if(action==='edit-reqinputs')toggleReqInputEditor(root);
+  else if(action==='toggle-req-preset')toggleReqPresetField(root.querySelector('.reqinputs-input'),root.querySelector('.reqedit'),control.dataset.field||'');
+  else if(action==='save-reqinputs')saveReqInputs(n,root);
   else if(action==='edit-workspace')editWorkspace(root);
   else if(action==='pick-dir')pickDir(n,root);
   else if(action==='browse-dir')browseDirs(root,root.querySelector('.ws-input').value||'~');
@@ -2462,6 +2759,8 @@ document.addEventListener('keydown',event=>{
 document.addEventListener('input',event=>{
   const control=event.target;
   if(control.matches&&control.matches('.repo-search')){filterRepos(control.closest('.repobrowser'),control.value);return;}
+  if(control.matches&&control.matches('#new-req-inputs')){syncReqPresetButtons($('#new-req-presets'),control);return;}
+  if(control.matches&&control.matches('.reqinputs-input')){syncReqPresetButtons(control.closest('.reqedit'),control);return;}
   if(!control.matches||!control.matches('[data-action="card-watch"]'))return;
   const root=control.closest('[data-agent]');
   if(root)watchCard(control,root.querySelector('.cardlong'));

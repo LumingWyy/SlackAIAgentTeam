@@ -26,6 +26,7 @@ import logging
 import os
 import pty
 import re
+import secrets
 import shutil
 import sys
 import tempfile
@@ -67,6 +68,10 @@ MANIFEST_TEMPLATE = BASE_DIR / "slack-app-manifest-agent.yaml"
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$")
+REQ_INPUT_FIELD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+CALLER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+SLACK_BOT_ID_RE = re.compile(r"^B[A-Z0-9]+$")
+CALLER_TOKEN_SECRET_RE = re.compile(r"\A[\x21-\x7e]{24,512}\Z")
 
 # Running multi_app admin API (source for monitor / hot-swap model)
 ADMIN_BASE = os.environ.get("ADMIN_BASE", "http://127.0.0.1:8766")
@@ -497,6 +502,130 @@ def _resolve_openai_base_url(entry: dict, defaults: dict, env: dict) -> str:
     ).strip().rstrip("/")
 
 
+def _parse_required_inputs_payload(raw_val: Any) -> list[str]:
+    if raw_val is None or raw_val == "":
+        return []
+    if isinstance(raw_val, str):
+        tokens = [p.strip() for p in re.split(r"[,\s]+", raw_val) if p.strip()]
+    elif isinstance(raw_val, list):
+        tokens = [str(p).strip() for p in raw_val if str(p).strip()]
+    else:
+        raise ValueError("required_inputs must be a list or comma-separated string")
+    out: list[str] = []
+    for item in tokens:
+        if not REQ_INPUT_FIELD_RE.fullmatch(item):
+            raise ValueError(f"invalid required_inputs field: {item!r}")
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _normalize_agent_required_inputs(
+    entry: dict[str, Any], defaults: dict[str, Any]
+) -> list[str]:
+    src = (
+        entry.get("required_inputs")
+        if "required_inputs" in entry
+        else defaults.get("required_inputs")
+    )
+    if not isinstance(src, list):
+        return []
+    out: list[str] = []
+    for item in src:
+        s = str(item or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _format_state_gateway_acl(
+    raw: dict[str, Any],
+    env: dict[str, str],
+    *,
+    visible_agent_names: set[str] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ext_out: list[dict[str, Any]] = []
+    raw_ext = raw.get("external_callers")
+    ext_items: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw_ext, dict):
+        for cid, val in raw_ext.items():
+            ext_items.append((str(cid).strip().lower(), val if isinstance(val, dict) else {}))
+    elif isinstance(raw_ext, list):
+        for item in raw_ext:
+            if isinstance(item, str):
+                ext_items.append((item.strip().lower(), {}))
+            elif isinstance(item, dict):
+                cid = str(item.get("caller_id") or item.get("id") or "").strip().lower()
+                ext_items.append((cid, item))
+    for cid, body in ext_items:
+        if not cid:
+            continue
+        allowed = [
+            str(a).strip()
+            for a in (body.get("allowed_agents") or [])
+            if str(a).strip()
+        ]
+        if visible_agent_names is not None:
+            if allowed:
+                allowed = [a for a in allowed if a in visible_agent_names]
+                if not allowed:
+                    continue
+            else:
+                allowed = sorted(visible_agent_names)
+        tok_env = f"SLACK_AGENT_CALLER_TOKEN_{cid.upper()}"
+        tok_set = bool(env.get(tok_env) or os.environ.get(tok_env))
+        ext_out.append(
+            {
+                "caller_id": cid,
+                "allowed_agents": allowed,
+                "description": str(body.get("description") or ""),
+                "token_env": tok_env,
+                "token_set": tok_set,
+            }
+        )
+
+    bots_out: list[dict[str, Any]] = []
+    raw_bots = raw.get("trusted_caller_bots")
+    bot_items: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw_bots, dict):
+        for bid, val in raw_bots.items():
+            bot_items.append((str(bid).strip(), val if isinstance(val, dict) else {}))
+    elif isinstance(raw_bots, list):
+        for item in raw_bots:
+            if isinstance(item, str):
+                bot_items.append((item.strip(), {}))
+            elif isinstance(item, dict):
+                bid = str(item.get("bot_id") or item.get("id") or "").strip()
+                bot_items.append((bid, item))
+    for bid, body in bot_items:
+        if not bid:
+            continue
+        allowed = [
+            str(a).strip()
+            for a in (body.get("allowed_agents") or [])
+            if str(a).strip()
+        ]
+        if visible_agent_names is not None:
+            if allowed:
+                allowed = [a for a in allowed if a in visible_agent_names]
+                if not allowed:
+                    continue
+            else:
+                allowed = sorted(visible_agent_names)
+        try:
+            max_rounds = int(body.get("max_rounds_per_thread", 4) or 4)
+        except (TypeError, ValueError):
+            max_rounds = 4
+        bots_out.append(
+            {
+                "bot_id": bid,
+                "allowed_agents": allowed,
+                "max_rounds_per_thread": max(1, min(50, max_rounds)),
+            }
+        )
+    return ext_out, bots_out
+
+
 async def h_state(request: web.Request) -> web.Response:
     raw = read_yaml()
     env = read_env_file()
@@ -504,8 +633,9 @@ async def h_state(request: web.Request) -> web.Response:
     default_runtime = defaults.get("runtime") or "claude"
     global_repo = (raw.get("github") or {}).get("repo")
     default_base_url = _resolve_openai_base_url({}, defaults, env)
+    visible_entries = _visible_entries(request, raw)
     agents = []
-    for entry in _visible_entries(request, raw):
+    for entry in visible_entries:
         bot_env, app_env = token_env_names(entry, defaults)
         openai_key_env = (
             entry.get("openai_api_key_env")
@@ -540,6 +670,12 @@ async def h_state(request: web.Request) -> web.Response:
                     or defaults.get("auto_routing_tiers")
                     or {}
                 ),
+                "required_inputs": _normalize_agent_required_inputs(
+                    entry, defaults
+                ),
+                "required_inputs_explicit": _normalize_agent_required_inputs(
+                    entry, {}
+                ),
                 "persona": entry.get("persona") or "",
                 "card": entry.get("card") or "",
                 "workspace": entry.get("workspace") or "",
@@ -563,6 +699,15 @@ async def h_state(request: web.Request) -> web.Response:
                 "openai_base_url": base_url,
             }
         )
+    can_edit_acl = _principal_controls_node(request, raw)
+    vis_names = (
+        None
+        if can_edit_acl
+        else {str(a.get("name") or "") for a in agents if a.get("name")}
+    )
+    ext_callers_state, caller_bots_state = _format_state_gateway_acl(
+        raw, env, visible_agent_names=vis_names
+    )
     return web.json_response(
         {
             "agents": agents,
@@ -570,6 +715,9 @@ async def h_state(request: web.Request) -> web.Response:
             "budget": raw.get("budget") or {},
             "github": raw.get("github") or {},
             "openai_base_url": default_base_url,
+            "can_edit_gateway_acl": can_edit_acl,
+            "external_callers": ext_callers_state,
+            "trusted_caller_bots": caller_bots_state,
         }
     )
 
@@ -652,11 +800,31 @@ async def h_save_agent(request: web.Request) -> web.Response:
         existing = _require_agent_access(
             request, name, raw, allow_admin_create=True
         )
+        actor = _principal(request)
         agents: list[dict[str, Any]] = raw.setdefault("agents", [])
+        has_owner_mode = any(
+            isinstance(a, dict) and _entry_owner(a, raw) for a in agents
+        )
+        explicit_owner = ""
+        if "owner" in body and str(body.get("owner") or "").strip():
+            if not actor.is_admin:
+                raise web.HTTPForbidden(text="forbidden")
+            try:
+                explicit_owner = require_slack_human_id(
+                    str(body.get("owner") or ""), field_name="owner"
+                )
+            except RuntimeError as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=400)
         entry = existing
         if entry is None:
             entry = {"name": name}
+            if explicit_owner:
+                entry["owner"] = explicit_owner
+            elif has_owner_mode and actor.user_id:
+                entry["owner"] = actor.user_id
             agents.append(entry)
+        elif explicit_owner:
+            entry["owner"] = explicit_owner
         if runtime:
             entry["runtime"] = runtime
         entry["optional"] = bool(body.get("optional", True))
@@ -690,6 +858,15 @@ async def h_save_agent(request: web.Request) -> web.Response:
                 entry["auto_routing_tiers"] = tiers
             elif tiers in ({}, None, ""):
                 entry.pop("auto_routing_tiers", None)
+        if "required_inputs" in body:
+            try:
+                req_in = _parse_required_inputs_payload(body.get("required_inputs"))
+            except ValueError as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=400)
+            if req_in:
+                entry["required_inputs"] = req_in
+            else:
+                entry.pop("required_inputs", None)
         tools = body.get("allowed_tools")
         if isinstance(tools, list) and tools:
             entry["allowed_tools"] = [str(t) for t in tools]
@@ -775,8 +952,248 @@ async def h_update_persona(request: web.Request) -> web.Response:
                 entry["card"] = card
             else:
                 entry.pop("card", None)
+        if "required_inputs" in body:
+            try:
+                req_in = _parse_required_inputs_payload(body.get("required_inputs"))
+            except ValueError as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=400)
+            if req_in:
+                entry["required_inputs"] = req_in
+            else:
+                entry.pop("required_inputs", None)
         write_yaml(raw)
     return web.json_response({"ok": True, "reload": await _admin_reload()})
+
+
+async def h_update_agent_required_inputs(request: web.Request) -> web.Response:
+    """Update an agent's zero-token required_inputs contract and hot reload."""
+    name = request.match_info["name"]
+    if not NAME_RE.match(name):
+        raise web.HTTPBadRequest(text="invalid name")
+    raw = read_yaml()
+    if _require_agent_access(request, name, raw) is None:
+        return web.json_response({"ok": False, "error": "unknown agent"}, status=404)
+    body = await request.json()
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "JSON object required"}, status=400)
+    try:
+        req_in = _parse_required_inputs_payload(body.get("required_inputs"))
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    async with _CONFIG_LOCK:
+        raw = read_yaml()
+        entry = _require_agent_access(request, name, raw)
+        if entry is None:
+            return web.json_response({"ok": False, "error": "unknown agent"}, status=404)
+        if req_in:
+            entry["required_inputs"] = req_in
+        else:
+            entry.pop("required_inputs", None)
+        write_yaml(raw)
+    return web.json_response(
+        {
+            "ok": True,
+            "required_inputs": req_in,
+            "reload": await _admin_reload(),
+        }
+    )
+
+
+async def h_save_gateway_config(request: web.Request) -> web.Response:
+    """Persist global external_callers & trusted_caller_bots + optional .env tokens."""
+    if not _principal_controls_node(request, read_yaml()):
+        raise web.HTTPForbidden(text="forbidden")
+    body = await request.json()
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "JSON object required"}, status=400)
+
+    ext_yaml: dict[str, dict[str, Any]] | None = None
+    env_updates: dict[str, str] = {}
+    generated_tokens: dict[str, str] = {}
+
+    if "external_callers" in body:
+        raw_ext = body.get("external_callers")
+        if raw_ext is None:
+            raw_ext = []
+        if not isinstance(raw_ext, list):
+            return web.json_response(
+                {"ok": False, "error": "external_callers must be a list"},
+                status=400,
+            )
+        ext_yaml = {}
+        seen_cids: set[str] = set()
+        for item in raw_ext:
+            if not isinstance(item, dict):
+                return web.json_response(
+                    {"ok": False, "error": "each external_callers entry must be an object"},
+                    status=400,
+                )
+            cid = str(item.get("caller_id") or "").strip().lower()
+            if not cid or not CALLER_ID_RE.fullmatch(cid):
+                return web.json_response(
+                    {"ok": False, "error": f"invalid caller_id: {cid!r}"},
+                    status=400,
+                )
+            if cid in seen_cids:
+                return web.json_response(
+                    {"ok": False, "error": f"duplicate caller_id: {cid!r}"},
+                    status=400,
+                )
+            seen_cids.add(cid)
+            raw_allowed = item.get("allowed_agents") or []
+            if isinstance(raw_allowed, str):
+                raw_allowed = [x.strip() for x in re.split(r"[,\s]+", raw_allowed) if x.strip()]
+            if not isinstance(raw_allowed, list):
+                return web.json_response(
+                    {"ok": False, "error": f"caller {cid}: allowed_agents must be a list"},
+                    status=400,
+                )
+            allowed_clean: list[str] = []
+            for ag in raw_allowed:
+                ag_name = str(ag).strip()
+                if not ag_name:
+                    continue
+                if not NAME_RE.fullmatch(ag_name):
+                    return web.json_response(
+                        {"ok": False, "error": f"caller {cid}: invalid agent name {ag_name!r}"},
+                        status=400,
+                    )
+                if ag_name not in allowed_clean:
+                    allowed_clean.append(ag_name)
+            desc = str(item.get("description") or "").strip()
+            pol_dict: dict[str, Any] = {}
+            if allowed_clean:
+                pol_dict["allowed_agents"] = allowed_clean
+            if desc:
+                pol_dict["description"] = desc
+            ext_yaml[cid] = pol_dict
+
+            tok_env_name = f"SLACK_AGENT_CALLER_TOKEN_{cid.upper()}"
+            has_inline_tok = "token" in item and bool(str(item.get("token") or "").strip())
+            if item.get("generate_token") is True or has_inline_tok:
+                if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9_]{0,63}$", cid):
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error": f"caller {cid}: use letters, digits, and '_' only when storing a .env token",
+                        },
+                        status=400,
+                    )
+            if item.get("generate_token") is True:
+                gen_val = f"sat_{secrets.token_urlsafe(28)}"
+                env_updates[tok_env_name] = gen_val
+                generated_tokens[cid] = gen_val
+            elif has_inline_tok:
+                tok_val = str(item.get("token") or "").strip()
+                if not CALLER_TOKEN_SECRET_RE.fullmatch(tok_val):
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error": f"caller {cid}: token must be >=24 printable non-whitespace ASCII characters",
+                        },
+                        status=400,
+                    )
+                env_updates[tok_env_name] = tok_val
+
+    bots_yaml: dict[str, dict[str, Any]] | None = None
+    if "trusted_caller_bots" in body:
+        raw_bots = body.get("trusted_caller_bots")
+        if raw_bots is None:
+            raw_bots = []
+        if not isinstance(raw_bots, list):
+            return web.json_response(
+                {"ok": False, "error": "trusted_caller_bots must be a list"},
+                status=400,
+            )
+        bots_yaml = {}
+        seen_bids: set[str] = set()
+        for item in raw_bots:
+            if not isinstance(item, dict):
+                return web.json_response(
+                    {"ok": False, "error": "each trusted_caller_bots entry must be an object"},
+                    status=400,
+                )
+            bid = str(item.get("bot_id") or "").strip()
+            if not bid or not SLACK_BOT_ID_RE.fullmatch(bid):
+                return web.json_response(
+                    {"ok": False, "error": f"invalid Slack bot_id (expected B[A-Z0-9]+): {bid!r}"},
+                    status=400,
+                )
+            if bid in seen_bids:
+                return web.json_response(
+                    {"ok": False, "error": f"duplicate Slack bot_id: {bid!r}"},
+                    status=400,
+                )
+            seen_bids.add(bid)
+            raw_allowed = item.get("allowed_agents") or []
+            if isinstance(raw_allowed, str):
+                raw_allowed = [x.strip() for x in re.split(r"[,\s]+", raw_allowed) if x.strip()]
+            if not isinstance(raw_allowed, list):
+                return web.json_response(
+                    {"ok": False, "error": f"bot {bid}: allowed_agents must be a list"},
+                    status=400,
+                )
+            allowed_clean = []
+            for ag in raw_allowed:
+                ag_name = str(ag).strip()
+                if not ag_name:
+                    continue
+                if not NAME_RE.fullmatch(ag_name):
+                    return web.json_response(
+                        {"ok": False, "error": f"bot {bid}: invalid agent name {ag_name!r}"},
+                        status=400,
+                    )
+                if ag_name not in allowed_clean:
+                    allowed_clean.append(ag_name)
+            try:
+                rounds = int(item.get("max_rounds_per_thread", 4))
+            except (TypeError, ValueError):
+                return web.json_response(
+                    {"ok": False, "error": f"bot {bid}: max_rounds_per_thread must be an integer"},
+                    status=400,
+                )
+            if rounds < 1 or rounds > 50:
+                return web.json_response(
+                    {"ok": False, "error": f"bot {bid}: max_rounds_per_thread must be between 1 and 50"},
+                    status=400,
+                )
+            pol_dict = {"max_rounds_per_thread": rounds}
+            if allowed_clean:
+                pol_dict["allowed_agents"] = allowed_clean
+            bots_yaml[bid] = pol_dict
+
+    async with _CONFIG_LOCK:
+        raw = read_yaml()
+        if not _principal_controls_node(request, raw):
+            raise web.HTTPForbidden(text="forbidden")
+        if ext_yaml is not None:
+            if ext_yaml:
+                raw["external_callers"] = ext_yaml
+            else:
+                raw.pop("external_callers", None)
+        if bots_yaml is not None:
+            if bots_yaml:
+                raw["trusted_caller_bots"] = bots_yaml
+            else:
+                raw.pop("trusted_caller_bots", None)
+        write_yaml(raw)
+        if env_updates:
+            upsert_env(env_updates)
+        env_after = read_env_file()
+        ext_state, bots_state = _format_state_gateway_acl(
+            raw, env_after, visible_agent_names=None
+        )
+
+    return web.json_response(
+        {
+            "ok": True,
+            "external_callers": ext_state,
+            "trusted_caller_bots": bots_state,
+            "generated_tokens": generated_tokens,
+            "token_restart_hint": bool(env_updates),
+            "reload": await _admin_reload(),
+        }
+    )
 
 
 async def _inspect_workspace(path: str) -> dict[str, Any]:
@@ -3040,8 +3457,12 @@ def make_app(
     app.router.add_get("/api/manifest/{name}", h_manifest)
     app.router.add_post("/api/validate", h_validate)
     app.router.add_post("/api/tokens", h_save_tokens)
+    app.router.add_post("/api/gateway-config", h_save_gateway_config)
     app.router.add_post("/api/agents", h_save_agent)
     app.router.add_post("/api/agents/{name}/persona", h_update_persona)
+    app.router.add_post(
+        "/api/agents/{name}/required_inputs", h_update_agent_required_inputs
+    )
     app.router.add_post("/api/agents/{name}/workspace", h_update_workspace)
     app.router.add_post(
         "/api/agents/{name}/auto_routing", h_update_agent_auto_routing
