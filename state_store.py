@@ -240,6 +240,21 @@ CREATE TABLE IF NOT EXISTS stopped_threads (
 )
 """
 
+# Author-owned scheduled reminders (Raft-style durable self-wakeups).
+_AGENT_REMINDERS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_reminders (
+    reminder_id TEXT PRIMARY KEY,
+    agent       TEXT NOT NULL,
+    team_id     TEXT NOT NULL DEFAULT '',
+    channel_id  TEXT NOT NULL,
+    thread_ts   TEXT NOT NULL,
+    note        TEXT NOT NULL,
+    fire_at     REAL NOT NULL,
+    created_at  REAL NOT NULL,
+    version     INTEGER NOT NULL DEFAULT 1
+)
+"""
+
 
 class StateStoreLockError(RuntimeError):
     """Raised when another live StateStore already owns the same DB path."""
@@ -313,6 +328,7 @@ class StateStore:
             conn.execute(_ACTIVATION_LEDGER_SCHEMA)
             conn.execute(_AGENT_PAUSE_SCHEMA)
             conn.execute(_STOPPED_THREADS_SCHEMA)
+            conn.execute(_AGENT_REMINDERS_SCHEMA)
             conn.commit()
             self._conn = conn
             self._harden_file_perms()
@@ -2687,6 +2703,49 @@ class StateStore:
                 (scope, agent, key, github_repo),
             )
         return result
+
+    def save_reminder(self, reminder: Any) -> bool:
+        """Persist one armed reminder row."""
+        if self._conn is None:
+            return False
+        return self._exec(
+            "INSERT OR REPLACE INTO agent_reminders "
+            "(reminder_id, agent, team_id, channel_id, thread_ts, note, fire_at, created_at, version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(reminder.reminder_id),
+                str(reminder.agent),
+                str(reminder.team_id or ""),
+                str(reminder.channel_id),
+                str(reminder.thread_ts),
+                str(reminder.note),
+                float(reminder.fire_at),
+                float(reminder.created_at),
+                int(getattr(reminder, "version", 1)),
+            ),
+        )
+
+    def delete_reminder(self, reminder_id: str) -> bool:
+        if self._conn is None:
+            return False
+        return self._exec(
+            "DELETE FROM agent_reminders WHERE reminder_id=?",
+            (str(reminder_id),),
+        )
+
+    def load_armed_reminders(self) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        try:
+            rows = self._conn.execute(
+                "SELECT reminder_id, agent, team_id, channel_id, thread_ts, "
+                "note, fire_at, created_at, version "
+                "FROM agent_reminders ORDER BY fire_at ASC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error:
+            logger.warning("state store reminder read failed", exc_info=True)
+            return []
 
     def close(self) -> None:
         if self._conn is not None:

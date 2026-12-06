@@ -476,8 +476,61 @@ def main(argv: list[str] | None = None) -> int:
     p_ids.add_argument("--person", required=True)
     p_ids.add_argument("--env", default=".env")
     p_ids.add_argument("--write", action="store_true", help="store them in team.yaml")
+    p_iotf = sub.add_parser(
+        "import-otf",
+        help="import an OpenTeamFormat (v1alpha1) directory into agents.yaml",
+    )
+    p_iotf.add_argument("bundle", help="path to OpenTeam directory or team.yaml")
+    p_iotf.add_argument("--out", default="agents.otf.yaml")
+    p_iotf.add_argument("--workspace-root", default=None)
+    p_iotf.add_argument("--runtime", default="claude")
+    p_iotf.add_argument("--strict", action="store_true")
+    p_eotf = sub.add_parser(
+        "export-otf",
+        help="export agents.yaml into a portable OpenTeamFormat (v1alpha1) bundle",
+    )
+    p_eotf.add_argument("agents_yaml", help="path to agents.yaml")
+    p_eotf.add_argument("--out", required=True, help="output bundle directory")
+    p_eotf.add_argument("--team-name", default="slack-agent-team")
     args = parser.parse_args(argv)
     try:
+        if args.command == "import-otf":
+            from slack_agent_team.config.open_team_format import (
+                OpenTeamFormatError,
+                import_open_team_to_agents_config,
+            )
+
+            try:
+                cfg_map = import_open_team_to_agents_config(
+                    args.bundle,
+                    workspace_root=args.workspace_root,
+                    default_runtime=args.runtime,
+                    strict=args.strict,
+                )
+            except OpenTeamFormatError as exc:
+                raise TeamError(str(exc)) from exc
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(_dump(cfg_map), encoding="utf-8")
+            print(f"wrote {out_path}")
+            return 0
+        if args.command == "export-otf":
+            from slack_agent_team.config.open_team_format import (
+                OpenTeamFormatError,
+                export_agents_config_to_open_team,
+            )
+
+            try:
+                written = export_agents_config_to_open_team(
+                    args.agents_yaml,
+                    args.out,
+                    team_name=args.team_name,
+                )
+            except OpenTeamFormatError as exc:
+                raise TeamError(str(exc)) from exc
+            for item in written:
+                print(f"wrote {item}")
+            return 0
         team = load_team(args.team)
         if args.command == "build":
             for path in build(team, Path(args.out)):

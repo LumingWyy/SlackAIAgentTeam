@@ -12,7 +12,8 @@
 
 | 文件 | 作用 |
 |------|------|
-| `multi_app.py` | 多 agent 入口：配置加载、Roster、SlackAgent、Socket Mode |
+| `multi_app.py` | 多 agent 入口：Socket Mode 接线与运行时生命周期编排（向后兼容门面） |
+| `slack_agent_team/` | 模块化核心包（参考 Raft 与 OAR 架构）：`contracts`、`config`（含 `OpenTeamFormat v1alpha1` 导入导出）、`runtime`（配额/并发准入/驱动注册表/提示词）、`oar`（`SessionKernel` 单调事件流、子代理归因、预留前脱敏、诚实控制结果、纯函数观测折叠与 `/runtimes` 探针）、`memory`（持久化 `MEMORY.md` 与跨引擎 Constructed Wake Context 续接）、`coordination`（`SeenFrontier`、`HeldDraftStore`、持久化 `REMINDER` 自提醒与纯函数生命周期状态机）、`admin_api`、`webui_assets` |
 | `multi_core.py` | 纯逻辑层（不依赖 slack/claude 包） |
 | `state_store.py` | SQLite 线程状态持久化（会话/交接摘要跨重启保留） |
 | `issue_claim.py` | 宿主侧 GitHub issue 认领工具（v2 租约：`claim` / `renew` / `release` / `verify`） |
@@ -80,6 +81,21 @@ agents:
 | 端点 | — | — | 官方 OpenAI，或 `openai_base_url` / `OPENAI_BASE_URL` |
 
 模型与 runtime 可在 webui「监控」页面对**运行中进程热切换**（确认对话框；下一回合生效；会写回 `agents.yaml`，重启后保持）。切到 `openai` 前，对应 Key（或本机 CLI Proxy 的 `openai_base_url`）需在 client 构建时可用；若启动后才补 Key / base URL，需要重启一次。
+
+### 根据任务难度自动切换模型与推理强度（Adaptive Difficulty Routing）
+
+支持根据每轮任务的实际复杂度（`easy` / `medium` / `hard` / `extreme`）**单轮动态切换模型与推理强度（effort）**，同时完整保留当前线程的会话连续性（`resume` / `previous_response_id` 不会丢失）：
+
+- **多信号难度评估**：综合分析中/日/英指令语义（简单确认/小改 vs 并发死锁/安全审计/架构重构）、代码块与报错堆栈、涉及文件与步骤清单数量、结构化 `HANDOFF`、附件与长线程上下文；新鲜度复检自动降级为 `easy`，巡检自动按 `hard+` 处理。也可在消息中用显式标签强制指定：`[difficulty:hard]`、`[难度:极高]`、`[tier:easy]`。
+- **内置与自定义档位（`auto_routing_tiers`）**：
+  - `claude` 默认：`easy → haiku/low`、`medium → sonnet/medium`、`hard → opus/high`、`extreme → opus/xhigh`
+  - `codex` / `openai` 默认：保留配置模型（或自定义各档模型），按难度自动切换 `low` / `medium` / `high` / `xhigh`
+  - 可在 `defaults.auto_routing_tiers` 或单 agent 的 `auto_routing_tiers` 中按 runtime 自定义每档 `{model, effort}`。
+- **四端联动开关（默认关闭 `false`）**：
+  1. **配置文件**：`agents.yaml` 的 `defaults.auto_routing: true/false`、单 agent `auto_routing: true/false` 或环境变量 `AUTO_ROUTING=1`
+  2. **WebUI 控制台**：监控页顶部「全员按难度自动切模型」一键总开关、每张智能体卡片的独立开关 + 最近路由判定徽章，以及「构成」页开关（自动持久化写回 `agents.yaml`）
+  3. **Slack 运维命令**：`!auto <@agent> [status|on|off|toggle]`（修改限 owner/项目管理员）
+  4. **管理 HTTP API**：`POST /agents/{name}/auto_routing` 与全局批量 `POST /auto_routing`
 
 ### 本机 CLI Proxy（Grok / Antigravity 等）
 
@@ -395,9 +411,11 @@ DM 中人类可无 `@` 对话（peer 不会在 DM 中交接）。
 
 | 命令 | 效果 |
 |------|------|
-| `!status <@agent>` | 会话 / 近期 tokens / 回合 / 交接摘要 / 剩余预算 |
+| `!status <@agent>` | 会话 / 近期 tokens / 回合 / 交接摘要 / 剩余预算（开启自动路由时附带状态） |
 | `!reset <@agent>` | 完全重置该线程的会话、统计与摘要 |
 | `!roles <@agent>` | 当前频道 agent roster + 职责摘要（`card`，空则 persona 首行） |
+| `!reminders <@agent>` | 查看当前线程待触发的自提醒 |
+| `!auto <@agent> [status\|on\|off\|toggle]` | 查看或切换按任务难度自动切换模型与推理强度开关（修改仅限 owner / 项目管理员） |
 
 示例：`!status <@U_DEV>`。主要给人与 `dx` 用。
 

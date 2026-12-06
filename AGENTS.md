@@ -2,7 +2,16 @@
 
 ## Project Structure & Module Organization
 
-`multi_app.py` is the runtime entry point and contains Slack, Claude, and Codex integration. Keep reusable decision logic in `multi_core.py`; `webui.py` serves the local configuration and monitoring console. Agent definitions live in `agents.yaml`, which is local and gitignored (this machine's workspaces and repos); `agents.example.yaml` is the tracked template it is created from on first run. Slack setup templates are in `slack-app-manifest*.yaml`. Tests mirror these boundaries in `tests/test_multi_core.py`, `tests/test_multi_app_config.py`, and `tests/test_webui.py`. Docker support is defined by `Dockerfile` and `docker-compose.yml`.
+`multi_app.py` is the runtime entry point and wires Slack Socket Mode to the modular `slack_agent_team/` package:
+- `slack_agent_team/contracts.py`: Raft-inspired shared domain types (`SeenFrontier`, `HeldDraft`, `AgentReminder`, `AgentLifecycleSnapshot`, `ConstructedWakeBriefing`).
+- `slack_agent_team/config/`: `AgentConfig` / `GlobalConfig` / `Roster` models, credential-free YAML validation, and `OpenTeamFormat` (`openteamformat.org/v1alpha1`) importer/exporter (`import-otf` / `export-otf` in `team_init.py`).
+- `slack_agent_team/runtime/`: Owner token quotas & `NodeRuntimeLimiter` (`quotas.py`), declarative runtime driver registry (`drivers.py`), and system prompt builders (`prompts.py`).
+- `slack_agent_team/oar/`: Open Agent Runtime (`@botiverse/oar`) kernel (`SessionKernel`, dense monotonic `RecordEnvelope` stream with root/subagent `agent_path` attribution and pre-retention redaction, honest `ControlOutcome`, `UnsupportedOptionError`, `observe.py` pure view folds, `orientation.py` `/runtimes` probe, and `testing.py` `ScriptedRuntime`).
+- `slack_agent_team/memory/`: Bounded symlink-safe per-agent `MEMORY.md` (`workspace_memory.py`) and cross-runtime Constructed Wake Context & deterministic rollover (`wake_recycle.py`).
+- `slack_agent_team/coordination/`: `SeenFrontierRegistry` & `HeldDraftStore`, durable `ReminderScheduler`, and pure `reduce_agent_lifecycle`.
+- `slack_agent_team/admin_api.py` & `slack_agent_team/webui_assets/index.html`: Local control-plane HTTP routes (`/healthz`, `/runtimes`, `/state`, `/reload`) and extracted SPA assets for `webui.py`.
+
+Keep pure parsing, activation, budgeting, and formatting logic in `multi_core.py`; `webui.py` serves the local configuration and monitoring console. Agent definitions live in `agents.yaml` (local and gitignored); `agents.example.yaml` is the tracked template. Tests mirror these boundaries in `tests/` (`test_multi_core.py`, `test_multi_app_config.py`, `test_webui.py`, `test_raft_and_oar_architecture.py`, `test_open_team_format.py`). Docker support is defined by `Dockerfile` and `docker-compose.yml`.
 
 ## Build, Test, and Development Commands
 

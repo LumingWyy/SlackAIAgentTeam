@@ -12,7 +12,8 @@
 
 | ファイル | 役割 |
 |----------|------|
-| `multi_app.py` | マルチ agent 入口：設定読込、Roster、SlackAgent、Socket Mode |
+| `multi_app.py` | マルチ agent 入口：Socket Mode 配線とオーケストレーション |
+| `slack_agent_team/` | モジュラーコアパッケージ（Raft & OAR 参照）：`contracts`、`config`（`OpenTeamFormat v1alpha1` 入出力対応）、`runtime`（クォータ・同時実行制御・ドライバ登録・プロンプト）、`oar`（`SessionKernel` 単調レコードストリーム・サブエージェント帰属・保持前リダクション・型付き制御結果・`observe` 純粋畳み込み・`/runtimes` プローブ）、`memory`（永続 `MEMORY.md` と Constructed Wake Context）、`coordination`（`SeenFrontier`・`HeldDraftStore`・永続 `REMINDER`・ライフサイクル reducer）、`admin_api`、`webui_assets` |
 | `multi_core.py` | 純粋ロジック層（slack/claude パッケージ非依存） |
 | `state_store.py` | SQLite スレッド状態永続化（セッション/要約が再起動をまたいで残る） |
 | `issue_claim.py` | ホスト側の GitHub issue claim ツール（v2 lease: `claim` / `renew` / `release` / `verify`） |
@@ -80,6 +81,14 @@ agents:
 | エンドポイント | — | — | 公式 OpenAI、または `openai_base_url` / `OPENAI_BASE_URL` |
 
 モデルと runtime は webui「監視」タブで**稼働中ホットスワップ**可能（確認ダイアログ；次ターンから；`agents.yaml` へ書き戻され再起動後も維持）。`openai` へ切り替えるには、Key（またはローカル CLI Proxy の `openai_base_url`）が client 構築時に利用可能である必要があります。起動後に Key / base URL を追加した場合は一度再起動してください。
+
+### タスク難易度に応じたモデル・推論強度の自動切替（`auto_routing`）
+
+依頼の複雑さ（`easy` / `medium` / `hard` / `extreme`）を毎ターン判定し、スレッドのセッション継続（`resume` / `previous_response_id`）を保ったまま**モデルと推論強度（effort）を自動切替**できます：
+
+- **多言語マルチシグナル判定**：日・中・英の指示内容、コードブロック・スタックトレース、対象ファイル数、チェックリスト、`HANDOFF`、添付ファイル、文脈量を総合評価（新鮮度チェックは `easy`、自律 patrol は `hard+`）。`[difficulty:hard]` や `[難易度:低]` タグで明示指定も可能です。
+- **既定・カスタム階層（`auto_routing_tiers`）**：`claude` は既定で `haiku/low`・`sonnet/medium`・`opus/high`・`opus/xhigh` を自動選択し、`codex` / `openai` は推論強度（`low`〜`xhigh`）と任意の階層別モデルを切り替えます。
+- **4系統のON/OFFスイッチ（既定 `false`）**：`agents.yaml`（`defaults.auto_routing` / `agents[].auto_routing` / `AUTO_ROUTING=1`）、WebUI コンソール（監視ヘッダーの一括スイッチ・各カード個別スイッチ・構成タブ）、Slack `!auto <@agent> [status|on|off|toggle]`（変更は owner/admin のみ）、管理 API（`POST /agents/{name}/auto_routing`・`POST /auto_routing`）。
 
 ### ローカル CLI Proxy（Grok / Antigravity など）
 
@@ -352,6 +361,8 @@ DM では人間は `@` なしで会話可能（peer の DM 引き継ぎはしな
 | `!status <@agent>` | セッション / token / ターン / 要約 / 残予算 |
 | `!reset <@agent>` | そのスレッドのセッション等を完全リセット |
 | `!roles <@agent>` | 現在チャンネルの agent 構成と職責（`card`、空なら persona 1 行目） |
+| `!reminders <@agent>` | スレッド内の予約リマインダー一覧 |
+| `!auto <@agent> [status\|on\|off\|toggle]` | タスク難易度自動切替の確認・ON/OFF（変更は owner/admin のみ） |
 
 ## チャンネル指針（topic / purpose）
 

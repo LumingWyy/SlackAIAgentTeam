@@ -20,6 +20,22 @@ defaults:
   max_turns: 25
   context_rollover_tokens: 60000
   reply_language: English
+  # Task-difficulty adaptive model & reasoning-effort routing (default: false).
+  # Toggle anytime via WebUI Monitor/Setup switch, Admin POST /auto_routing,
+  # or Slack `!auto <@agent> on|off|toggle|status`.
+  auto_routing: false
+  # Optional custom tier mapping (flat or per-runtime: claude / codex / openai):
+  # auto_routing_tiers:
+  #   claude:
+  #     easy: {model: haiku, effort: low}
+  #     medium: {model: sonnet, effort: medium}
+  #     hard: {model: opus, effort: high}
+  #     extreme: {model: opus, effort: xhigh}
+  #   codex:
+  #     easy: {effort: low}
+  #     medium: {effort: medium}
+  #     hard: {effort: high}
+  #     extreme: {effort: xhigh}
 agents:
 - name: dev
   workspace: ~/workspace/agent-sandbox-dev

@@ -3,13 +3,84 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import multiprocessing
 import os
 import re
 import subprocess
+import time
+import uuid
 from pathlib import Path
 
 import pytest
+
+
+class _FileEvent:
+    """Pickleable cross-process event fallback when POSIX SemLock is sandboxed."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = str(path)
+
+    def set(self) -> None:
+        Path(self._path).write_text("1", encoding="utf-8")
+
+    def wait(self, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        target = Path(self._path)
+        while not target.exists():
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
+
+
+class _FileQueue:
+    """Pickleable cross-process queue fallback when POSIX SemLock is sandboxed."""
+
+    def __init__(self, directory: Path) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        self._dir = str(directory)
+
+    def put(self, item: tuple) -> None:
+        base = Path(self._dir)
+        tmp = base / f".tmp-{os.getpid()}-{uuid.uuid4().hex}"
+        final = base / f"{time.monotonic_ns():020d}-{os.getpid()}-{uuid.uuid4().hex}.json"
+        tmp.write_text(json.dumps(list(item)), encoding="utf-8")
+        os.replace(tmp, final)
+
+    def get(self, timeout: float = 30.0) -> tuple:
+        deadline = time.monotonic() + timeout
+        base = Path(self._dir)
+        while True:
+            items = sorted(base.glob("*.json"))
+            for item in items:
+                try:
+                    claimed = item.with_suffix(".claimed")
+                    os.replace(item, claimed)
+                except OSError:
+                    continue
+                data = tuple(json.loads(claimed.read_text(encoding="utf-8")))
+                claimed.unlink(missing_ok=True)
+                return data
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timed out waiting for child result")
+            time.sleep(0.01)
+
+
+def _ipc_event(context, tmp_path: Path, name: str):
+    try:
+        return context.Event()
+    except PermissionError:
+        ipc_dir = tmp_path / ".ipc"
+        ipc_dir.mkdir(parents=True, exist_ok=True)
+        return _FileEvent(ipc_dir / f"{name}.event")
+
+
+def _ipc_queue(context, tmp_path: Path, name: str):
+    try:
+        return context.Queue()
+    except PermissionError:
+        return _FileQueue(tmp_path / ".ipc" / f"{name}.queue")
 
 from state_store import StateStore
 from worktree_manager import (
@@ -1000,9 +1071,9 @@ def test_remove_rejects_cross_process_active_lease(tmp_path, start_method):
     )
     asyncio.run(manager.ensure(plan, owner="U01ALICE"))
     context = multiprocessing.get_context(start_method)
-    ready_event = context.Event()
-    release_event = context.Event()
-    result_queue = context.Queue()
+    ready_event = _ipc_event(context, tmp_path, f"ready-{start_method}")
+    release_event = _ipc_event(context, tmp_path, f"release-{start_method}")
+    result_queue = _ipc_queue(context, tmp_path, f"result-{start_method}")
     process = context.Process(
         target=_process_hold_lease,
         args=(
@@ -1066,8 +1137,8 @@ def test_two_processes_create_one_deterministic_worktree(tmp_path):
     repo = _repo(tmp_path)
     root = tmp_path / "worktrees"
     context = multiprocessing.get_context("spawn")
-    start_event = context.Event()
-    result_queue = context.Queue()
+    start_event = _ipc_event(context, tmp_path, "start-two")
+    result_queue = _ipc_queue(context, tmp_path, "result-two")
     processes = [
         context.Process(
             target=_process_ensure,
@@ -1205,8 +1276,8 @@ def test_spawn_processes_share_common_dir_cap_across_different_roots(
 ):
     repo = _repo(tmp_path)
     context = multiprocessing.get_context("spawn")
-    start_event = context.Event()
-    result_queue = context.Queue()
+    start_event = _ipc_event(context, tmp_path, "start-cap")
+    result_queue = _ipc_queue(context, tmp_path, "result-cap")
     processes = [
         context.Process(
             target=_process_ensure_at_root,

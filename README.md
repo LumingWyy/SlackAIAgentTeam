@@ -12,7 +12,8 @@ Multiple agents run Socket Mode in one Python process. In channels, an agent spe
 
 | File | Role |
 |------|------|
-| `multi_app.py` | Multi-agent entry: config load, Roster, SlackAgent, Socket Mode |
+| `multi_app.py` | Multi-agent entry: Socket Mode wiring and runtime orchestration facade |
+| `slack_agent_team/` | Modular core package (inspired by Raft & OAR): `contracts`, `config` (incl. `OpenTeamFormat v1alpha1` import/export), `runtime` (quotas, concurrency limiter, driver registry, prompts), `oar` (`SessionKernel` monotonic record stream, subagent attribution, pre-retention redaction, typed control outcomes, pure `observe` folds, `/runtimes` orientation), `memory` (persistent `MEMORY.md` & Constructed Wake Context), `coordination` (`SeenFrontier`, `HeldDraftStore`, durable `REMINDER` scheduler, lifecycle reducer), `admin_api`, `webui_assets` |
 | `multi_core.py` | Pure logic layer (no slack/claude package deps) |
 | `state_store.py` | SQLite thread-state persistence (sessions / summaries survive restarts) |
 | `issue_claim.py` | Host-side GitHub issue claim tool (v2 lease: `claim` / `renew` / `release` / `verify`) |
@@ -80,6 +81,18 @@ agents:
 | Endpoint | — | — | official OpenAI, or `openai_base_url` / `OPENAI_BASE_URL` |
 
 Model and runtime can be **hot-swapped** on the webui Monitor tab while running (confirm dialog; next turn; persisted back to `agents.yaml` so restarts keep them). Switching to `openai` requires its key (or a configured `openai_base_url` for a local CLI Proxy) to have been available when the client was built; restart once if the key or base URL was added later.
+
+### Adaptive Task-Difficulty Routing (`auto_routing`)
+
+Each agent can dynamically switch **both model and reasoning effort** per turn based on task difficulty (`easy` / `medium` / `hard` / `extreme`) while keeping existing thread sessions (`resume` / `previous_response_id`) intact:
+
+- **Multi-signal difficulty classifier**: scores prompts across English / 中文 / 日本語 semantics, code fences, stack traces, file/PR references, multi-step checklists, structured `HANDOFF` envelopes, attachments, and thread depth (freshness rechecks route to `easy`; autonomous patrol routes to `hard+`). Explicit tags such as `[difficulty:hard]`, `[tier:easy]`, or `[难度:极高]` override heuristics for that turn.
+- **Default & custom tiers (`auto_routing_tiers`)**: `claude` defaults to `haiku/low` (`easy`), `sonnet/medium` (`medium`), `opus/high` (`hard`), and `opus/xhigh` (`extreme`); `codex` and `openai` dynamically scale reasoning effort (`low` → `xhigh`) and support custom per-tier models in `defaults.auto_routing_tiers` or `agents[].auto_routing_tiers`.
+- **Toggle switches everywhere (default `false`)**:
+  1. `agents.yaml` (`defaults.auto_routing`, `agents[].auto_routing`, or `AUTO_ROUTING=1`)
+  2. WebUI Console: global batch switch in Monitor header, per-agent switch + live route badge on Monitor cards, and Setup tab toggles (persisted to `agents.yaml`)
+  3. Slack ops command: `!auto <@agent> [status|on|off|toggle]` (mutations restricted to owner/project admin)
+  4. Admin HTTP API: `POST /agents/{name}/auto_routing` and `POST /auto_routing`
 
 ### Local CLI Proxy (Grok / Antigravity / …)
 
@@ -413,6 +426,8 @@ Mention the target agent with a command (**no** turn-budget cost; does **not** t
 | `!status <@agent>` | Session / recent tokens / turns / handoff summary / remaining budget |
 | `!reset <@agent>` | Full reset of session, stats, and summary for that thread |
 | `!roles <@agent>` | Current-channel agent roster + role summaries (`card`, or persona first line if card is empty) |
+| `!reminders <@agent>` | List armed thread reminders |
+| `!auto <@agent> [status\|on\|off\|toggle]` | Inspect or toggle task-difficulty auto model/effort routing (owner/admin to mutate) |
 
 Example: `!status <@U_DEV>`. Mainly for humans and `dx`.
 

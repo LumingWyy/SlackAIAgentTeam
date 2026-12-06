@@ -518,13 +518,13 @@ def mentions_registered_agent(text: str, agent_user_ids: set[str]) -> bool:
 def parse_command(text: str) -> tuple[str, list[str]] | None:
     """Parse an ops command.
 
-    After strip, if the text starts with ``!status`` / ``!reset`` / ``!roles``
+    After strip, if the text starts with ``!status`` / ``!reset`` / ``!roles`` / ``!reminders`` / ``!auto``
     (followed by whitespace or end of line), return
     ``(command name without bang, all IDs from MENTION_RE de-duped in order)``;
     otherwise (unknown ``!xxx``, plain text, non-word-boundary ``!statusx``, etc.) → None.
     """
     stripped = text.strip()
-    for name in ("status", "reset", "roles"):
+    for name in ("status", "reset", "roles", "reminders", "auto"):
         prefix = f"!{name}"
         if stripped == prefix or stripped.startswith(prefix + " "):
             return name, extract_mentions(stripped)
