@@ -1059,3 +1059,164 @@ agents:
             assert cancel_json["task"]["state"] == "canceled"
 
     asyncio.run(_run())
+
+
+def test_admin_state_aggregates_a2a_mcp_and_slack_bot_gateway_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _run() -> None:
+        roster = _make_roster()
+        caller_bots = {
+            "B01EXTBOT": CallerBotPolicy(
+                bot_id="B01EXTBOT",
+                allowed_agents=frozenset({"reviewer"}),
+                max_rounds_per_thread=2,
+            )
+        }
+        reviewer = _make_agent(
+            tmp_path,
+            "reviewer",
+            user_id="U01REV",
+            bot_id="B01REV",
+            roster=roster,
+            required_inputs=("pr_url",),
+            caller_bots=caller_bots,
+        )
+
+        async def fake_claude_rev(
+            prompt: str,
+            thread_key: str,
+            gen: tuple[int, int],
+            **_kwargs: Any,
+        ) -> str:
+            del prompt, gen
+            reviewer.sessions[thread_key] = "rev-telemetry-1"
+            reviewer.thread_stats[thread_key] = {
+                "input_tokens": 350,
+                "num_turns": 1,
+            }
+            return "Verdict: PASS\nTelemetry verified."
+
+        monkeypatch.setattr(reviewer, "_run_claude", fake_claude_rev)
+        monkeypatch.setattr(
+            reviewer, "_post_result", AsyncMock(return_value=None)
+        )
+
+        fake_client = AsyncMock()
+        fake_client.conversations_members = AsyncMock(
+            return_value={
+                "members": ["U01REV", "U01OWNER"],
+                "response_metadata": {},
+            }
+        )
+        fake_client.conversations_info = AsyncMock(
+            return_value={"channel": {}}
+        )
+        fake_client.conversations_replies = AsyncMock(
+            return_value={"messages": [], "response_metadata": {}}
+        )
+        fake_client.chat_getPermalink = AsyncMock(
+            return_value={"permalink": ""}
+        )
+        fake_client.reactions_add = AsyncMock()
+        fake_client.reactions_remove = AsyncMock()
+
+        async def fake_say(*, text: str, thread_ts: str | None = None) -> None:
+            del text, thread_ts
+
+        # 1. Trigger a Slack external_bot call on reviewer
+        await reviewer._on_message(
+            {"event_id": "EvTel1"},
+            {
+                "channel": "C01PROJ",
+                "ts": "300.1",
+                "thread_ts": "300.0",
+                "bot_id": "B01EXTBOT",
+                "text": (
+                    "<@U01REV> review PR\n"
+                    'HANDOFF {"target_agent_id": "reviewer", '
+                    '"goal": "Review PR #77", "done_criteria": ["ok"], '
+                    '"task_id": "bot-77", '
+                    '"inputs": {"pr_url": "https://github.com/org/repo/pull/77"}}'
+                ),
+            },
+            fake_client,
+            fake_say,
+        )
+        if reviewer._tasks:
+            await asyncio.gather(*list(reviewer._tasks))
+
+        gcfg = GlobalConfig(
+            max_agent_rounds=8,
+            github_repo=None,
+            patrol_channel=None,
+            control_auth_required=False,
+            trusted_caller_bots=caller_bots,
+            external_callers={
+                "orch": ExternalCallerPolicy(
+                    caller_id="orch",
+                    allowed_agents=frozenset({"reviewer"}),
+                    description="Orchestrator",
+                )
+            },
+        )
+        app = build_admin_app([reviewer], gcfg)
+        async with TestClient(TestServer(app)) as client:
+            # 2. A2A missing required_inputs -> preflight rejection counter + audit row
+            bad = await client.post(
+                "/v1/tasks",
+                json={"target_agent": "reviewer", "goal": "No link here"},
+            )
+            assert bad.status == 400
+
+            # 3. A2A completed call + deduplicated hit
+            a2a_payload = {
+                "target_agent": "reviewer",
+                "goal": "Review PR #78",
+                "inputs": {"pr_url": "https://github.com/org/repo/pull/78"},
+                "idempotency_key": "idem-78",
+            }
+            ok1 = await client.post("/v1/tasks", json=a2a_payload)
+            assert ok1.status == 200
+            ok2 = await client.post("/v1/tasks", json=a2a_payload)
+            assert ok2.status == 200
+
+            # 4. MCP delegate_task call
+            mcp_ok = await client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "delegate_task",
+                        "arguments": {
+                            "target_agent": "reviewer",
+                            "goal": "Review PR #79",
+                            "inputs": {
+                                "pr_url": "https://github.com/org/repo/pull/79"
+                            },
+                        },
+                    },
+                },
+            )
+            assert mcp_ok.status == 200
+
+            # 5. Inspect GET /state gateway snapshot
+            st = await (await client.get("/state")).json()
+            gw = st["gateway"]
+            assert gw["by_transport"] == {
+                "a2a": 2,
+                "mcp": 1,
+                "external_bot": 1,
+            }
+            assert gw["completed_tasks"] == 3
+            assert gw["failed_tasks"] == 1
+            assert gw["deduplicated_hits"] == 1
+            assert gw["preflight_rejections"] == 1
+            assert gw["total_input_tokens"] == 1050
+            assert len(gw["caller_bot_policies"]) == 1
+            assert len(gw["external_caller_policies"]) == 1
+            assert len(gw["tasks"]) == 4
+
+    asyncio.run(_run())

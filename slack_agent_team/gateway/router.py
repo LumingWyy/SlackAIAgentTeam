@@ -7,8 +7,9 @@ Unifies A2A HTTP, MCP, and programmatic task invocations onto ``AgentRunner``:
   preflight (``validate_agent_input_contract``) before waking any LLM.
 - Tracks task lifecycle (``submitted`` -> ``working`` -> ``completed`` |
   ``failed`` | ``canceled``), fans out OAR frames to live SSE subscribers,
-  optionally mirrors results + ``HANDOFF_RESULT`` to Slack, and dispatches
-  HMAC-SHA256 signed push webhooks.
+  optionally mirrors results + ``HANDOFF_RESULT`` to Slack, dispatches
+  HMAC-SHA256 signed push webhooks, and produces live telemetry snapshots for
+  the WebUI console.
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ from slack_agent_team.gateway.envelope import (
 logger = logging.getLogger("multi_app")
 
 MAX_RETAINED_TASKS = 512
+MAX_REJECTED_AUDIT = 64
 
 
 def _agent_owner(agent: Any) -> str:
@@ -55,6 +57,13 @@ def _agent_owner(agent: Any) -> str:
 def _agent_required_inputs(agent: Any) -> tuple[str, ...]:
     raw = getattr(agent.cfg, "required_inputs", ()) or ()
     return tuple(str(x).strip() for x in raw if str(x).strip())
+
+
+def _compact(text: str, *, limit: int = 160) -> str:
+    collapsed = " ".join((text or "").split()).strip()
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1].rstrip() + "…"
 
 
 def build_agent_skill_descriptor(agent: Any) -> dict[str, Any]:
@@ -197,6 +206,11 @@ class TaskGateway:
         self._idempotency_index: dict[tuple[str, str], str] = {}
         self._subscribers: dict[str, set[asyncio.Queue[TaskEvent | None]]] = {}
         self._webhook_sender = webhook_sender
+        self._audit_seq = 0
+        self._deduplicated_hits: dict[str, int] = {}
+        self._preflight_rejections: dict[str, int] = {}
+        self._authz_denials: dict[str, int] = {}
+        self._rejected_audit: list[dict[str, Any]] = []
 
     @property
     def agents_by_name(self) -> dict[str, Any]:
@@ -254,6 +268,48 @@ class TaskGateway:
             "skills": [build_agent_skill_descriptor(a) for a in visible],
         }
 
+    def _record_rejected_audit(
+        self,
+        *,
+        envelope: TaskEnvelope,
+        principal: CallerPrincipal,
+        agent_owner: str,
+        error_code: str,
+        summary: str,
+    ) -> None:
+        self._audit_seq += 1
+        now_wall = time.time()
+        audit_id = f"rej-{int(now_wall * 1000)}-{self._audit_seq}"
+        self._rejected_audit.append(
+            {
+                "id": audit_id,
+                "task_id": audit_id,
+                "target_agent": envelope.target_agent,
+                "agent_owner": agent_owner,
+                "caller_id": principal.caller_id,
+                "caller_kind": principal.kind,
+                "transport": envelope.transport,
+                "conversation_id": envelope.conversation_id,
+                "goal": _compact(envelope.goal, limit=160),
+                "state": "failed",
+                "created_at": round(now_wall, 4),
+                "updated_at": round(now_wall, 4),
+                "deduplicated": False,
+                "cancellable": False,
+                "duration_ms": 0,
+                "input_tokens": 0,
+                "error_code": error_code,
+                "route_model": "",
+                "route_difficulty": "",
+                "kept_for_cache": False,
+                "summary": _compact(summary, limit=180),
+            }
+        )
+        if len(self._rejected_audit) > MAX_REJECTED_AUDIT:
+            del self._rejected_audit[
+                : len(self._rejected_audit) - MAX_REJECTED_AUDIT
+            ]
+
     def _append_event(
         self, record: TaskRecord, kind: str, payload: dict[str, Any]
     ) -> None:
@@ -298,15 +354,30 @@ class TaskGateway:
             raise KeyError(f"unknown target_agent: {envelope.target_agent!r}")
         owner = _agent_owner(agent)
         if not principal.can_invoke(agent.name, agent_owner=owner):
-            raise TaskAuthorizationError(
-                f"caller {principal.caller_id!r} is not authorized to invoke {agent.name!r}"
+            self._authz_denials[agent.name] = (
+                self._authz_denials.get(agent.name, 0) + 1
             )
+            msg = (
+                f"caller {principal.caller_id!r} is not authorized to invoke "
+                f"{agent.name!r}"
+            )
+            self._record_rejected_audit(
+                envelope=envelope,
+                principal=principal,
+                agent_owner=owner,
+                error_code="forbidden",
+                summary=msg,
+            )
+            raise TaskAuthorizationError(msg)
 
         # 1. Idempotency deduplication
         if envelope.idempotency_key:
             idem_tuple = (principal.caller_id, envelope.idempotency_key)
             existing_id = self._idempotency_index.get(idem_tuple)
             if existing_id and existing_id in self._tasks:
+                self._deduplicated_hits[agent.name] = (
+                    self._deduplicated_hits.get(agent.name, 0) + 1
+                )
                 existing = self._tasks[existing_id]
                 if wait and not existing.is_terminal:
                     await asyncio.wait_for(
@@ -336,7 +407,18 @@ class TaskGateway:
             inputs=envelope.inputs,
         )
         if missing:
-            raise InputContractViolation(agent.name, missing)
+            self._preflight_rejections[agent.name] = (
+                self._preflight_rejections.get(agent.name, 0) + 1
+            )
+            exc = InputContractViolation(agent.name, missing)
+            self._record_rejected_audit(
+                envelope=envelope,
+                principal=principal,
+                agent_owner=owner,
+                error_code="missing_required_inputs",
+                summary=str(exc),
+            )
+            raise exc
 
         # 3. Create TaskRecord and dispatch background coroutine
         record = TaskRecord(
@@ -430,6 +512,223 @@ class TaskGateway:
         if wait:
             await asyncio.wait_for(record.done_event.wait(), timeout=timeout)
         return record
+
+    @staticmethod
+    def _serialize_monitor_task(rec: TaskRecord) -> dict[str, Any]:
+        out = rec.outcome
+        route = (out.route if out is not None and out.route else None) or {}
+        receipt = out.handoff_result if out is not None else None
+        return {
+            "id": rec.task_id,
+            "task_id": rec.task_id,
+            "target_agent": rec.envelope.target_agent,
+            "agent_owner": rec.agent_owner,
+            "caller_id": rec.caller_id,
+            "caller_kind": rec.caller_kind,
+            "transport": rec.envelope.transport,
+            "conversation_id": rec.envelope.conversation_id,
+            "goal": _compact(rec.envelope.goal, limit=160),
+            "state": rec.state,
+            "created_at": round(rec.created_at, 4),
+            "updated_at": round(rec.updated_at, 4),
+            "deduplicated": rec.deduplicated,
+            "cancellable": not rec.is_terminal,
+            "duration_ms": int(out.duration_ms if out is not None else 0),
+            "input_tokens": int(out.input_tokens if out is not None else 0),
+            "error_code": str(out.error_code if out is not None else ""),
+            "route_model": str(
+                route.get("model")
+                or (receipt.route_model if receipt is not None else "")
+                or ""
+            ),
+            "route_difficulty": str(
+                route.get("difficulty")
+                or (receipt.route_difficulty if receipt is not None else "")
+                or ""
+            ),
+            "kept_for_cache": bool(
+                route.get("kept_for_cache")
+                or route.get("kept_effort_for_cache")
+            ),
+            "summary": _compact(
+                receipt.summary if receipt is not None else "", limit=180
+            ),
+        }
+
+    def status_snapshot(
+        self,
+        *,
+        visible_agent_names: set[str] | None = None,
+        gcfg: Any = None,
+        limit_tasks: int = 40,
+    ) -> dict[str, Any]:
+        """Build an owner-scoped real-time telemetry & task snapshot for /state."""
+        visible_records = [
+            rec
+            for rec in self._tasks.values()
+            if visible_agent_names is None
+            or rec.envelope.target_agent in visible_agent_names
+        ]
+        visible_rejected = [
+            item
+            for item in self._rejected_audit
+            if visible_agent_names is None
+            or item.get("target_agent") in visible_agent_names
+        ]
+
+        ext_bot_tasks: list[dict[str, Any]] = []
+        slack_accepted = 0
+        slack_denied_acl = 0
+        slack_denied_rounds = 0
+        slack_preflight_rej = 0
+        for agent in self._agents_list:
+            if (
+                visible_agent_names is not None
+                and agent.name not in visible_agent_names
+            ):
+                continue
+            tracker = getattr(agent, "_external_bot_rounds", None)
+            if tracker is None or not hasattr(tracker, "snapshot"):
+                continue
+            snap = tracker.snapshot()
+            slack_accepted += int(snap.get("accepted_calls") or 0)
+            slack_denied_acl += int(snap.get("denied_acl") or 0)
+            slack_denied_rounds += int(snap.get("denied_round_limit") or 0)
+            slack_preflight_rej += int(snap.get("preflight_rejected") or 0)
+            ext_bot_tasks.extend(snap.get("tasks") or [])
+
+        by_transport: dict[str, int] = {
+            "a2a": 0,
+            "mcp": 0,
+            "external_bot": len(ext_bot_tasks),
+        }
+        by_state: dict[str, int] = {
+            "submitted": 0,
+            "working": 0,
+            "completed": 0,
+            "failed": 0,
+            "canceled": 0,
+        }
+
+        monitor_items: list[dict[str, Any]] = []
+        durations: list[int] = []
+        total_tokens = 0
+
+        for rec in visible_records:
+            tr = str(rec.envelope.transport or "a2a")
+            by_transport[tr] = by_transport.get(tr, 0) + 1
+            by_state[rec.state] = by_state.get(rec.state, 0) + 1
+            serialized = self._serialize_monitor_task(rec)
+            monitor_items.append(serialized)
+            if serialized["duration_ms"] > 0:
+                durations.append(serialized["duration_ms"])
+            total_tokens += serialized["input_tokens"]
+
+        for rej in visible_rejected:
+            tr = str(rej.get("transport") or "a2a")
+            by_transport[tr] = by_transport.get(tr, 0) + 1
+            by_state["failed"] = by_state.get("failed", 0) + 1
+            monitor_items.append(dict(rej))
+
+        for bot_item in ext_bot_tasks:
+            st_key = str(bot_item.get("state") or "completed")
+            by_state[st_key] = by_state.get(st_key, 0) + 1
+            dur = int(bot_item.get("duration_ms") or 0)
+            if dur > 0:
+                durations.append(dur)
+            total_tokens += int(bot_item.get("input_tokens") or 0)
+            monitor_items.append(dict(bot_item))
+
+        monitor_items.sort(
+            key=lambda x: (
+                -float(x.get("created_at") or 0.0),
+                str(x.get("task_id") or ""),
+            )
+        )
+        capped_items = monitor_items[: max(1, min(100, int(limit_tasks)))]
+
+        def _sum_agent_counter(counter: dict[str, int]) -> int:
+            if visible_agent_names is None:
+                return sum(counter.values())
+            return sum(
+                v for k, v in counter.items() if k in visible_agent_names
+            )
+
+        dedup_hits = _sum_agent_counter(self._deduplicated_hits)
+        preflight_rej = (
+            _sum_agent_counter(self._preflight_rejections)
+            + slack_preflight_rej
+        )
+        authz_denials = (
+            _sum_agent_counter(self._authz_denials)
+            + slack_denied_acl
+            + slack_denied_rounds
+        )
+
+        raw_caller_bots = getattr(gcfg, "trusted_caller_bots", None) or {}
+        raw_ext_callers = getattr(gcfg, "external_callers", None) or {}
+        caller_bot_policies: list[dict[str, Any]] = []
+        for bid in sorted(raw_caller_bots):
+            pol = raw_caller_bots[bid]
+            allowed = sorted(getattr(pol, "allowed_agents", ()) or ())
+            if visible_agent_names is not None and allowed:
+                allowed = [a for a in allowed if a in visible_agent_names]
+                if not allowed:
+                    continue
+            caller_bot_policies.append(
+                {
+                    "bot_id": bid,
+                    "allowed_agents": allowed,
+                    "max_rounds_per_thread": int(
+                        getattr(pol, "max_rounds_per_thread", 4) or 4
+                    ),
+                }
+            )
+
+        external_caller_policies: list[dict[str, Any]] = []
+        for cid in sorted(raw_ext_callers):
+            pol = raw_ext_callers[cid]
+            allowed = sorted(getattr(pol, "allowed_agents", ()) or ())
+            if visible_agent_names is not None and allowed:
+                allowed = [a for a in allowed if a in visible_agent_names]
+                if not allowed:
+                    continue
+            external_caller_policies.append(
+                {
+                    "caller_id": cid,
+                    "allowed_agents": allowed,
+                    "description": str(getattr(pol, "description", "") or ""),
+                }
+            )
+
+        active_tasks = by_state.get("submitted", 0) + by_state.get("working", 0)
+        total_calls = sum(by_transport.values())
+        avg_duration_ms = (
+            int(round(sum(durations) / len(durations))) if durations else 0
+        )
+
+        return {
+            "retained_tasks": len(visible_records),
+            "total_calls": total_calls,
+            "active_tasks": active_tasks,
+            "completed_tasks": by_state.get("completed", 0),
+            "failed_tasks": by_state.get("failed", 0),
+            "canceled_tasks": by_state.get("canceled", 0),
+            "deduplicated_hits": dedup_hits,
+            "preflight_rejections": preflight_rej,
+            "authz_denials": authz_denials,
+            "total_input_tokens": total_tokens,
+            "avg_duration_ms": avg_duration_ms,
+            "by_transport": by_transport,
+            "by_state": by_state,
+            "trusted_caller_bots": [p["bot_id"] for p in caller_bot_policies],
+            "external_callers": [
+                p["caller_id"] for p in external_caller_policies
+            ],
+            "caller_bot_policies": caller_bot_policies,
+            "external_caller_policies": external_caller_policies,
+            "tasks": capped_items,
+        }
 
     def get_task(
         self, task_id: str, principal: CallerPrincipal

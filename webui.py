@@ -66,6 +66,7 @@ ENV_FILE = Path(
 MANIFEST_TEMPLATE = BASE_DIR / "slack-app-manifest-agent.yaml"
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$")
 
 # Running multi_app admin API (source for monitor / hot-swap model)
 ADMIN_BASE = os.environ.get("ADMIN_BASE", "http://127.0.0.1:8766")
@@ -1388,13 +1389,20 @@ async def h_live_state(request: web.Request) -> web.Response:
                     and not actor.legacy
                 ):
                     agents = payload.get("agents")
+                    own_agent_names: set[str] = set()
                     if isinstance(agents, list):
-                        payload["agents"] = [
+                        scoped_agents = [
                             item
                             for item in agents
                             if isinstance(item, dict)
                             and item.get("owner") == actor.user_id
                         ]
+                        payload["agents"] = scoped_agents
+                        own_agent_names = {
+                            str(item.get("name") or "")
+                            for item in scoped_agents
+                            if item.get("name")
+                        }
                     usage = payload.get("owner_usage")
                     if isinstance(usage, dict):
                         own = usage.get(actor.user_id)
@@ -1411,6 +1419,13 @@ async def h_live_state(request: web.Request) -> web.Response:
                             if isinstance(item, dict)
                             and item.get("owner") == actor.user_id
                         ]
+                    gateway = payload.get("gateway")
+                    if isinstance(gateway, dict):
+                        payload["gateway"] = _scope_gateway_payload(
+                            gateway,
+                            owner_id=actor.user_id,
+                            own_agent_names=own_agent_names,
+                        )
                 return web.json_response(payload)
     except Exception:
         return web.json_response(
@@ -1419,6 +1434,14 @@ async def h_live_state(request: web.Request) -> web.Response:
                 "agents": [],
                 "owner_usage": {},
                 "worktrees": [],
+                "gateway": {
+                    "retained_tasks": 0,
+                    "total_calls": 0,
+                    "active_tasks": 0,
+                    "by_transport": {"a2a": 0, "mcp": 0, "external_bot": 0},
+                    "by_state": {},
+                    "tasks": [],
+                },
             }
         )
 
@@ -1858,6 +1881,81 @@ async def h_live_slack_identity(request: web.Request) -> web.Response:
     return await _live_agent_action(request, "slack-identity")
 
 
+def _scope_gateway_payload(
+    gateway: dict[str, Any],
+    *,
+    owner_id: str,
+    own_agent_names: set[str],
+) -> dict[str, Any]:
+    """Defense-in-depth owner scoping for /state gateway telemetry."""
+    raw_tasks = gateway.get("tasks")
+    scoped_tasks = [
+        item
+        for item in (raw_tasks if isinstance(raw_tasks, list) else [])
+        if isinstance(item, dict)
+        and (
+            item.get("agent_owner") == owner_id
+            or (
+                not item.get("agent_owner")
+                and str(item.get("target_agent") or "") in own_agent_names
+            )
+        )
+    ]
+    by_transport = {"a2a": 0, "mcp": 0, "external_bot": 0}
+    by_state = {
+        "submitted": 0,
+        "working": 0,
+        "completed": 0,
+        "failed": 0,
+        "canceled": 0,
+    }
+    durations: list[int] = []
+    tokens = 0
+    for item in scoped_tasks:
+        tr = str(item.get("transport") or "a2a")
+        by_transport[tr] = by_transport.get(tr, 0) + 1
+        st = str(item.get("state") or "completed")
+        by_state[st] = by_state.get(st, 0) + 1
+        dur = int(item.get("duration_ms") or 0)
+        if dur > 0:
+            durations.append(dur)
+        tokens += int(item.get("input_tokens") or 0)
+    bot_pols = [
+        p
+        for p in (gateway.get("caller_bot_policies") or [])
+        if isinstance(p, dict)
+        and set(p.get("allowed_agents") or ()) & own_agent_names
+    ]
+    ext_pols = [
+        p
+        for p in (gateway.get("external_caller_policies") or [])
+        if isinstance(p, dict)
+        and set(p.get("allowed_agents") or ()) & own_agent_names
+    ]
+    return {
+        **gateway,
+        "retained_tasks": sum(
+            1 for t in scoped_tasks if t.get("transport") != "external_bot"
+        ),
+        "total_calls": len(scoped_tasks),
+        "active_tasks": by_state["submitted"] + by_state["working"],
+        "completed_tasks": by_state["completed"],
+        "failed_tasks": by_state["failed"],
+        "canceled_tasks": by_state["canceled"],
+        "total_input_tokens": tokens,
+        "avg_duration_ms": (
+            int(round(sum(durations) / len(durations))) if durations else 0
+        ),
+        "by_transport": by_transport,
+        "by_state": by_state,
+        "trusted_caller_bots": [p.get("bot_id") for p in bot_pols if p.get("bot_id")],
+        "external_callers": [p.get("caller_id") for p in ext_pols if p.get("caller_id")],
+        "caller_bot_policies": bot_pols,
+        "external_caller_policies": ext_pols,
+        "tasks": scoped_tasks,
+    }
+
+
 async def h_live_remove_worktree(request: web.Request) -> web.Response:
     identity_digest = request.match_info["identity_digest"]
     if not re.fullmatch(r"[0-9a-f]{64}", identity_digest):
@@ -1865,6 +1963,60 @@ async def h_live_remove_worktree(request: web.Request) -> web.Response:
     data, status = await _admin_post(
         f"/worktrees/{identity_digest}/remove", {}
     )
+    return web.json_response(data, status=status)
+
+
+async def h_live_gateway_tasks(request: web.Request) -> web.Response:
+    limit_raw = request.query.get("limit", "50")
+    try:
+        limit = max(1, min(200, int(limit_raw)))
+    except ValueError:
+        limit = 50
+    try:
+        authorization = _CONTROL_AUTHORIZATION.get()
+        headers = (
+            {"Authorization": authorization} if authorization else None
+        )
+        async with ClientSession() as session:
+            async with session.get(
+                f"{ADMIN_BASE}/v1/tasks?limit={limit}",
+                headers=headers,
+                timeout=5,
+            ) as resp:
+                payload = await resp.json()
+                actor = _principal(request)
+                if (
+                    isinstance(payload, dict)
+                    and not actor.is_admin
+                    and not actor.legacy
+                ):
+                    raw_cfg = read_yaml()
+                    own_names = {
+                        str(e.get("name") or "")
+                        for e in _visible_entries(request, raw_cfg)
+                        if e.get("name")
+                    }
+                    tasks = payload.get("tasks")
+                    if isinstance(tasks, list):
+                        payload["tasks"] = [
+                            t
+                            for t in tasks
+                            if isinstance(t, dict)
+                            and str(t.get("target_agent") or "") in own_names
+                        ]
+                return web.json_response(payload, status=resp.status)
+    except Exception as exc:
+        return web.json_response(
+            {"ok": False, "tasks": [], "error": f"multi_app に接続できません: {exc}"},
+            status=502,
+        )
+
+
+async def h_live_cancel_gateway_task(request: web.Request) -> web.Response:
+    task_id = request.match_info["task_id"]
+    if not TASK_ID_RE.fullmatch(task_id):
+        raise web.HTTPBadRequest(text="invalid task_id")
+    data, status = await _admin_post(f"/v1/tasks/{task_id}/cancel", {})
     return web.json_response(data, status=status)
 
 
@@ -2902,6 +3054,11 @@ def make_app(
     app.router.add_get("/api/issues", h_issues)
     app.router.add_get("/api/channel-rules", h_channel_rules)
     app.router.add_get("/api/live/state", h_live_state)
+    app.router.add_get("/api/live/gateway/tasks", h_live_gateway_tasks)
+    app.router.add_post(
+        "/api/live/gateway/tasks/{task_id}/cancel",
+        h_live_cancel_gateway_task,
+    )
     app.router.add_post(
         "/api/live/worktrees/{identity_digest}/remove",
         h_live_remove_worktree,

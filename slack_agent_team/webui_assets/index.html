@@ -182,9 +182,9 @@ a:hover{text-decoration-color:var(--accent)}
 .transcript-health .metric b{color:var(--ink);font-weight:500;font-variant-numeric:tabular-nums;margin-left:2px}
 
 /* section headings inside monitor */
-.seccap,.quota-title,.worktree-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-family:var(--display);
+.seccap,.quota-title,.worktree-title,.gateway-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-family:var(--display);
   font-size:1.08rem;font-weight:600;letter-spacing:-.01em;color:var(--ink);padding:22px 0 10px}
-.quota-section,.worktree-section{padding:4px 0 18px;border-bottom:1px solid var(--line)}
+.quota-section,.worktree-section,.gateway-section{padding:4px 0 18px;border-bottom:1px solid var(--line)}
 .tasksec{padding:4px 0 14px;border-bottom:1px solid var(--line)}
 
 /* quota */
@@ -216,6 +216,35 @@ a:hover{text-decoration-color:var(--accent)}
 .worktree-meta{font-family:var(--mono);font-size:.7rem;color:var(--muted);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .worktree-actions{display:flex;align-items:center;gap:10px}
 .worktree-actions .state{white-space:nowrap}
+
+/* external gateway (A2A / MCP / Caller Bots) */
+.gw-filters{display:inline-flex;gap:4px;flex-wrap:wrap}
+.gw-fbtn{appearance:none;font-family:var(--mono);font-size:.68rem;padding:3px 9px;border-radius:var(--pill);
+  border:1px solid var(--line);background:var(--surface);color:var(--muted);cursor:pointer;transition:all .16s var(--out)}
+.gw-fbtn:hover{color:var(--ink);border-color:var(--line-2)}
+.gw-fbtn.on{background:var(--accent-wash);border-color:color-mix(in oklch,var(--accent) 36%,var(--line));color:var(--accent-ink);font-weight:500}
+.gw-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:8px;margin-bottom:10px}
+.gw-kpi{padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--surface)}
+.gw-kpi .v{font-family:var(--display);font-size:1.08rem;font-variant-numeric:tabular-nums;color:var(--ink)}
+.gw-kpi .k{font-family:var(--mono);font-size:.65rem;color:var(--muted);margin-top:2px}
+.gw-kpi .s{font-family:var(--mono);font-size:.64rem;color:var(--faint);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gw-policies{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.gw-pol{font-family:var(--mono);font-size:.69rem;padding:3px 9px;border-radius:var(--r-sm);background:var(--surface);
+  border:1px solid var(--line);color:var(--ink-2)}
+.gw-pol b{color:var(--ink);font-weight:500}
+.gw-list{display:grid;gap:8px}
+.gw-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 16px;align-items:center;padding:11px 14px;
+  border:1px solid var(--line);border-radius:var(--r-lg);background:var(--surface)}
+.gw-main{min-width:0}
+.gw-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-family:var(--mono);font-size:.74rem;color:var(--ink)}
+.gw-proto{font-size:.64rem;font-weight:600;letter-spacing:.04em;text-transform:uppercase;padding:1px 7px;border-radius:var(--pill);
+  background:var(--accent-wash);color:var(--accent-ink)}
+.gw-proto.mcp{background:color-mix(in oklch,var(--good) 14%,transparent);color:var(--good)}
+.gw-proto.bot{background:color-mix(in oklch,var(--warn) 15%,transparent);color:var(--warn)}
+.gw-goal{font-size:.83rem;color:var(--ink);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gw-subline{font-family:var(--mono);font-size:.69rem;color:var(--muted);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gw-actions{display:flex;align-items:center;gap:8px}
+.gw-actions .state{white-space:nowrap}
 
 /* tracked issues */
 .irow{display:grid;grid-template-columns:auto 1fr auto auto;gap:14px;align-items:center;padding:9px 2px;
@@ -298,7 +327,7 @@ textarea{line-height:1.55;resize:vertical}
 .confirm.arm.confirmed .arm-btn.yes path{animation:draw .38s var(--out) both}
 .confirm.arm.confirmed .arm-btn.no{opacity:.35}
 @keyframes draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
-.worktree-row .arm-slot{grid-column:1/-1}
+.worktree-row .arm-slot,.gw-row .arm-slot{grid-column:1/-1}
 .confirm.on{display:flex}
 .confirm .q{color:var(--ink);font-size:.9rem}
 .confirm .q b{font-weight:600;color:var(--accent-ink)}
@@ -549,7 +578,8 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:var(--r-lg);
   .ctl{grid-template-columns:1fr}.grid2{grid-template-columns:1fr}
   .trow{grid-template-columns:1fr auto}.node .aux{margin-left:0;width:100%}
   .irow{grid-template-columns:auto 1fr}.irow .iasg,.irow .ilabel{grid-column:2}
-  .worktree-row{grid-template-columns:1fr}.worktree-actions{justify-content:space-between}
+  .worktree-row,.gw-row{grid-template-columns:1fr}.worktree-actions,.gw-actions{justify-content:space-between}
+  .gw-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
   .quota-list{grid-template-columns:1fr}.quota-metrics{grid-template-columns:repeat(2,1fr)}
   .guide-hero{grid-template-columns:1fr}.guide-hero .sub,.guide-boundary{grid-column:1;grid-row:auto}
   .guide-hero .sub{margin-top:0}
@@ -830,6 +860,23 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:var(--r-lg);
       </div>
       <div class="worktree-list" id="worktrees"></div>
     </section>
+    <section class="gateway-section" id="gateway-section">
+      <div class="gateway-title">
+        <span data-i18n="gw.title">外部ゲートウェイ（A2A · MCP · 外部 Bot）</span>
+        <span class="src" data-i18n="gw.sub">/.well-known/agent.json · /v1/tasks · /mcp</span>
+        <span style="flex:1"></span>
+        <div class="gw-filters" id="gw-filters">
+          <button type="button" class="gw-fbtn on" data-gw-filter="all" data-i18n="gw.f.all">すべて</button>
+          <button type="button" class="gw-fbtn" data-gw-filter="a2a">A2A</button>
+          <button type="button" class="gw-fbtn" data-gw-filter="mcp">MCP</button>
+          <button type="button" class="gw-fbtn" data-gw-filter="external_bot" data-i18n="gw.f.bot">外部 Bot</button>
+          <button type="button" class="gw-fbtn" data-gw-filter="active" data-i18n="gw.f.active">実行中</button>
+        </div>
+      </div>
+      <div class="gw-kpis" id="gateway-stats"></div>
+      <div class="gw-policies" id="gateway-policies"></div>
+      <div class="gw-list" id="gateway-tasks"></div>
+    </section>
     <div class="tasksec">
       <div class="seccap"><span data-i18n="tasks.title">注目タスク</span>
         <span class="src" id="tasks-repo"></span>
@@ -1065,6 +1112,7 @@ const I18N={
    'quota.denied':'拒绝','quota.errors':'错误','quota.agent':'agent','quota.runtime':'runtime',
    'quota.turns':'轮次','quota.estimated':'估算',
    'worktree.title':'线程 worktree','worktree.sub':'仅可手动移除 clean、无未推送提交的 worktree','worktree.empty':'没有线程 worktree','worktree.active':'活跃','worktree.remove':'移除','worktree.confirm':'移除该 clean worktree？branch 会保留。','worktree.removed':'worktree 已移除，branch 已保留',
+   'gw.title':'外部网关（A2A · MCP · 外部 Bot）','gw.sub':'/.well-known/agent.json · /v1/tasks · /mcp','gw.empty':'暂无外部网关任务记录','gw.f.all':'全部','gw.f.bot':'外部 Bot','gw.f.active':'运行中','gw.k.a2a':'A2A 任务','gw.k.mcp':'MCP 调用','gw.k.bot':'外部 Bot','gw.k.active':'运行中 / 完成','gw.k.failed':'失败 / 取消','gw.k.guards':'拦截 / 幂等','gw.k.avg':'均耗 {ms}','gw.k.dedup':'幂等 {n}','gw.k.preflight':'契约拦截 {n}','gw.k.denied':'权限拦截 {n}','gw.pol.none':'未配置 external_callers 或 trusted_caller_bots（仅本地控制面可调用）','gw.pol.caller':'API/MCP 调用方','gw.pol.bot':'Slack 外部 Bot','gw.pol.all':'全部 agent','gw.pol.rounds':'上限 {n} 轮','gw.st.submitted':'排队中','gw.st.working':'运行中','gw.st.completed':'已完成','gw.st.failed':'失败','gw.st.canceled':'已取消','gw.cancel':'取消','gw.confirm':'确定取消进行中的网关任务 {id}？','gw.canceled':'✓ 已取消外部任务 {id}','gw.dedup':'幂等复用',
    'transcript.threads':'转录线程','transcript.messages':'内存消息','transcript.persisted':'持久消息','transcript.memory':'内存','transcript.database':'SQLite','transcript.warm':'完整','transcript.partial':'待补全','transcript.evictions':'淘汰','transcript.backfills':'回填','transcript.calls':'Slack 调用','transcript.failures':'失败',
    'empty.noagents':'没有智能体。请在「构成」添加并启动 multi_app。',
    'st.busy':'运行中','st.idle':'待机','st.off':'未连接','model.def':'既定模型',
@@ -1134,6 +1182,7 @@ const I18N={
    'quota.denied':'拒否','quota.errors':'エラー','quota.agent':'agent','quota.runtime':'runtime',
    'quota.turns':'ターン','quota.estimated':'推定',
    'worktree.title':'スレッド worktree','worktree.sub':'clean かつ未 push commit のない worktree だけ手動削除できます','worktree.empty':'スレッド worktree はありません','worktree.active':'使用中','worktree.remove':'削除','worktree.confirm':'この clean worktree を削除しますか？branch は保持されます。','worktree.removed':'worktree を削除し、branch を保持しました',
+   'gw.title':'外部ゲートウェイ（A2A · MCP · 外部 Bot）','gw.sub':'/.well-known/agent.json · /v1/tasks · /mcp','gw.empty':'外部ゲートウェイのタスク履歴はありません','gw.f.all':'すべて','gw.f.bot':'外部 Bot','gw.f.active':'実行中','gw.k.a2a':'A2A タスク','gw.k.mcp':'MCP 呼出','gw.k.bot':'外部 Bot','gw.k.active':'実行中 / 完了','gw.k.failed':'失敗 / 取消','gw.k.guards':'防御 / 冪等','gw.k.avg':'平均 {ms}','gw.k.dedup':'冪等 {n}','gw.k.preflight':'契約拒否 {n}','gw.k.denied':'権限拒否 {n}','gw.pol.none':'external_callers / trusted_caller_bots 未設定（管理トークンのみ許可）','gw.pol.caller':'API/MCP 呼出元','gw.pol.bot':'Slack 外部 Bot','gw.pol.all':'全 agent','gw.pol.rounds':'上限 {n} 回','gw.st.submitted':'待機中','gw.st.working':'実行中','gw.st.completed':'完了','gw.st.failed':'失敗','gw.st.canceled':'取消済','gw.cancel':'取消','gw.confirm':'実行中の外部タスク {id} をキャンセルしますか？','gw.canceled':'✓ 外部タスク {id} をキャンセルしました','gw.dedup':'冪等再利用',
    'transcript.threads':'履歴スレッド','transcript.messages':'メモリ内メッセージ','transcript.persisted':'永続メッセージ','transcript.memory':'メモリ','transcript.database':'SQLite','transcript.warm':'完全','transcript.partial':'補完待ち','transcript.evictions':'退避','transcript.backfills':'バックフィル','transcript.calls':'Slack 呼出','transcript.failures':'失敗',
    'empty.noagents':'エージェントがありません。「構成」で追加し multi_app を起動してください。',
    'st.busy':'実行中','st.idle':'待機','st.off':'未接続','model.def':'既定モデル',
@@ -1203,6 +1252,7 @@ const I18N={
    'quota.denied':'denied','quota.errors':'errors','quota.agent':'agent','quota.runtime':'runtime',
    'quota.turns':'turns','quota.estimated':'estimated',
    'worktree.title':'Thread worktrees','worktree.sub':'Only clean worktrees with no unpushed commits can be removed manually','worktree.empty':'No thread worktrees','worktree.active':'active','worktree.remove':'Remove','worktree.confirm':'Remove this clean worktree? Its branch will be retained.','worktree.removed':'Worktree removed; branch retained',
+   'gw.title':'External Gateway (A2A · MCP · Caller Bots)','gw.sub':'/.well-known/agent.json · /v1/tasks · /mcp','gw.empty':'No external gateway tasks recorded yet','gw.f.all':'All','gw.f.bot':'Slack Bot','gw.f.active':'Active','gw.k.a2a':'A2A tasks','gw.k.mcp':'MCP calls','gw.k.bot':'Slack bots','gw.k.active':'Active / Done','gw.k.failed':'Failed / Canceled','gw.k.guards':'Guards / Idem','gw.k.avg':'avg {ms}','gw.k.dedup':'idem {n}','gw.k.preflight':'preflight {n}','gw.k.denied':'denied {n}','gw.pol.none':'No external_callers or trusted_caller_bots configured (operator-only)','gw.pol.caller':'API/MCP caller','gw.pol.bot':'Slack bot','gw.pol.all':'all agents','gw.pol.rounds':'max {n} rounds','gw.st.submitted':'Queued','gw.st.working':'Working','gw.st.completed':'Completed','gw.st.failed':'Failed','gw.st.canceled':'Canceled','gw.cancel':'Cancel','gw.confirm':'Cancel in-flight gateway task {id}?','gw.canceled':'✓ Canceled gateway task {id}','gw.dedup':'deduplicated',
    'transcript.threads':'transcript threads','transcript.messages':'memory messages','transcript.persisted':'persisted messages','transcript.memory':'memory','transcript.database':'SQLite','transcript.warm':'complete','transcript.partial':'partial','transcript.evictions':'evictions','transcript.backfills':'backfills','transcript.calls':'Slack calls','transcript.failures':'failures',
    'empty.noagents':'No agents. Add one under Setup and start multi_app.',
    'st.busy':'Running','st.idle':'Idle','st.off':'Offline','model.def':'default model',
@@ -1615,6 +1665,7 @@ function armQuestion(a){
   if(a.kind==='runtime')return t('rt.confirm',{n:a.agent,r:a.value});
   if(a.kind==='restart')return t('rs.confirm',{n:a.agent});
   if(a.kind==='stop')return t('stop.confirm',{n:a.agent,c:a.value||0});
+  if(a.kind==='gw-cancel')return t('gw.confirm',{id:a.taskId});
   return t('worktree.confirm');
 }
 function armBar(key){
@@ -1644,6 +1695,7 @@ async function fireArmed(key,bar){
   else if(a.kind==='restart')await restartSessions(a.agent);
   else if(a.kind==='stop')await stopAgent(a.agent);
   else if(a.kind==='worktree')await doRemoveWorktree(a.digest);
+  else if(a.kind==='gw-cancel')await doCancelGatewayTask(a.taskId);
 }
 document.addEventListener('click',event=>{
   const btn=event.target.closest&&event.target.closest('[data-arm]');
@@ -1693,6 +1745,126 @@ async function doRemoveWorktree(identityDigest){
     else toast('✕ '+(r.error||t('toast.fail')),1);
   }catch(e){toast('✕ '+t('toast.fail'),1);}
 }
+
+let GW_FILTER='all', LAST_GATEWAY={};
+const GW_TASK_ID_RE=/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/;
+function fmtDurationMs(ms){
+  const n=Number(ms)||0;
+  if(n<=0)return '—';
+  return n<1000?(n+'ms'):((n/1000).toFixed(1)+'s');
+}
+function renderGateway(gw){
+  LAST_GATEWAY=gw||{};
+  const statsRoot=$('#gateway-stats'), polRoot=$('#gateway-policies'), listRoot=$('#gateway-tasks');
+  if(!statsRoot||!polRoot||!listRoot)return;
+  const byTr=LAST_GATEWAY.by_transport||{};
+  const a2a=Number(byTr.a2a)||0, mcp=Number(byTr.mcp)||0, bot=Number(byTr.external_bot)||0;
+  const act=Number(LAST_GATEWAY.active_tasks)||0, done=Number(LAST_GATEWAY.completed_tasks)||0;
+  const fail=Number(LAST_GATEWAY.failed_tasks)||0, canc=Number(LAST_GATEWAY.canceled_tasks)||0;
+  const dedup=Number(LAST_GATEWAY.deduplicated_hits)||0;
+  const pre=Number(LAST_GATEWAY.preflight_rejections)||0;
+  const den=Number(LAST_GATEWAY.authz_denials)||0;
+  const avgMs=fmtDurationMs(LAST_GATEWAY.avg_duration_ms);
+  const totTok=Number(LAST_GATEWAY.total_input_tokens)||0;
+  const kpis=[
+    [t('gw.k.a2a'),String(a2a),'POST /v1/tasks'],
+    [t('gw.k.mcp'),String(mcp),'POST /mcp · stdio'],
+    [t('gw.k.bot'),String(bot),'trusted_caller_bots'],
+    [t('gw.k.active'),`${act} / ${done}`,`${t('gw.k.avg',{ms:avgMs})} · ${totTok.toLocaleString()} ${t('tk')}`],
+    [t('gw.k.failed'),`${fail} / ${canc}`,`${t('gw.k.preflight',{n:pre})} · ${t('gw.k.denied',{n:den})}`],
+    [t('gw.k.guards'),String(pre+den+dedup),t('gw.k.dedup',{n:dedup})]
+  ];
+  statsRoot.innerHTML=kpis.map(([k,v,s])=>`<div class="gw-kpi"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div><div class="s" title="${esc(s)}">${esc(s)}</div></div>`).join('');
+
+  const extPols=Array.isArray(LAST_GATEWAY.external_caller_policies)?LAST_GATEWAY.external_caller_policies:[];
+  const botPols=Array.isArray(LAST_GATEWAY.caller_bot_policies)?LAST_GATEWAY.caller_bot_policies:[];
+  const chips=[];
+  extPols.forEach(p=>{
+    const targets=(p.allowed_agents&&p.allowed_agents.length)?p.allowed_agents.join(', '):t('gw.pol.all');
+    chips.push(`<span class="gw-pol" title="${esc(p.description||'')}">${esc(t('gw.pol.caller'))}: <b>${esc(p.caller_id)}</b> → ${esc(targets)}</span>`);
+  });
+  botPols.forEach(p=>{
+    const targets=(p.allowed_agents&&p.allowed_agents.length)?p.allowed_agents.join(', '):t('gw.pol.all');
+    const rds=t('gw.pol.rounds',{n:p.max_rounds_per_thread||4});
+    chips.push(`<span class="gw-pol">${esc(t('gw.pol.bot'))}: <b>${esc(p.bot_id)}</b> → ${esc(targets)} (${esc(rds)})</span>`);
+  });
+  polRoot.innerHTML=chips.length?chips.join(''):`<span class="gw-pol">${esc(t('gw.pol.none'))}</span>`;
+
+  const allTasks=Array.isArray(LAST_GATEWAY.tasks)?LAST_GATEWAY.tasks:[];
+  const filtered=allTasks.filter(item=>{
+    if(GW_FILTER==='all')return true;
+    if(GW_FILTER==='active')return item.state==='submitted'||item.state==='working';
+    return String(item.transport||'a2a')===GW_FILTER;
+  });
+  if(!filtered.length){
+    listRoot.innerHTML=`<div class="empty">${esc(t('gw.empty'))}</div>`;
+    return;
+  }
+  listRoot.innerHTML=filtered.map(item=>{
+    const tid=String(item.task_id||item.id||'');
+    const safeTid=GW_TASK_ID_RE.test(tid)?tid:'';
+    const tr=String(item.transport||'a2a');
+    const protoCls=tr==='mcp'?'mcp':(tr==='external_bot'?'bot':'a2a');
+    const protoLbl=tr==='external_bot'?'BOT':tr.toUpperCase();
+    const st=String(item.state||'completed');
+    const stCls=(st==='working'||st==='submitted')?'work':(st==='completed'?'idle':(st==='canceled'?'off':'paused'));
+    const stKey='gw.st.'+st;
+    const stLbl=I18N[LANG][stKey]?t(stKey):st;
+    const canCancel=Boolean(safeTid&&item.cancellable&&(st==='submitted'||st==='working'));
+    const metaParts=[];
+    if(item.conversation_id)metaParts.push(String(item.conversation_id));
+    if(item.route_model||item.route_difficulty){
+      const rTxt=[item.route_difficulty,item.route_model].filter(Boolean).join('→')+(item.kept_for_cache?' 🔒':'');
+      metaParts.push(rTxt);
+    }
+    if(item.duration_ms>0)metaParts.push(fmtDurationMs(item.duration_ms));
+    if(item.input_tokens>0)metaParts.push(Number(item.input_tokens).toLocaleString()+' '+t('tk'));
+    if(item.error_code)metaParts.push('err='+String(item.error_code));
+    if(item.summary)metaParts.push(String(item.summary));
+    const subline=metaParts.join(' · ');
+    return `<article class="gw-row" data-gw-task="${esc(safeTid)}">
+      <div class="gw-main">
+        <div class="gw-top">
+          <span class="gw-proto ${protoCls}">${esc(protoLbl)}</span>
+          <span>${esc(item.caller_id||'caller')} → <b>${esc(item.target_agent||'?')}</b></span>
+          <span style="color:var(--faint)">${esc(tid.slice(0,28))}</span>
+          ${item.deduplicated?`<span class="ilabel">${esc(t('gw.dedup'))}</span>`:''}
+        </div>
+        <div class="gw-goal" title="${esc(item.goal||'')}">${esc(item.goal||'—')}</div>
+        ${subline?`<div class="gw-subline" title="${esc(subline)}">${esc(subline)}</div>`:''}
+      </div>
+      <div class="gw-actions">
+        <span class="state ${stCls}">${esc(stLbl)}</span>
+        ${canCancel?`<button type="button" class="btn text" data-gw-cancel="${esc(safeTid)}">${esc(t('gw.cancel'))}</button>`:''}
+      </div>
+      <div class="arm-slot">${safeTid?armBar('gw:'+safeTid):''}</div>
+    </article>`;
+  }).join('');
+}
+function cancelGatewayTask(taskId){
+  if(!GW_TASK_ID_RE.test(String(taskId||'')))return;
+  const row=Array.from(document.querySelectorAll('.gw-row')).find(el=>el.dataset.gwTask===taskId);
+  arm('gw:'+taskId,{kind:'gw-cancel',taskId:taskId},row?row.querySelector('.arm-slot'):null);
+}
+async function doCancelGatewayTask(taskId){
+  if(!GW_TASK_ID_RE.test(String(taskId||'')))return;
+  try{
+    const r=await j('/api/live/gateway/tasks/'+encodeURIComponent(taskId)+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    if(r.ok){toast(t('gw.canceled',{id:taskId}));loadLive();}
+    else toast('✕ '+(r.error||t('toast.fail')),1);
+  }catch(e){toast('✕ '+t('toast.fail'),1);}
+}
+document.addEventListener('click',event=>{
+  const fbtn=event.target.closest&&event.target.closest('[data-gw-filter]');
+  if(fbtn){
+    GW_FILTER=fbtn.dataset.gwFilter||'all';
+    document.querySelectorAll('#gw-filters [data-gw-filter]').forEach(b=>b.classList.toggle('on',b===fbtn));
+    renderGateway(LAST_GATEWAY);
+    return;
+  }
+  const cbtn=event.target.closest&&event.target.closest('[data-gw-cancel]');
+  if(cbtn){cancelGatewayTask(cbtn.dataset.gwCancel||'');}
+});
 
 const REPLY_LANGS=['中文','日本語','English'];
 function langOpts(cur){const list=REPLY_LANGS.slice();if(cur&&!list.includes(cur))list.push(cur);
@@ -1812,6 +1984,7 @@ async function loadLive(){
     cell.classList.toggle('hi',!!h);rollText(cell,n);});
   renderOwnerQuotas(st.owner_usage||{});
   renderWorktrees(st.worktrees||[]);
+  renderGateway(st.gateway||{});
   const tr=st.transcript||{};
   const trCap=tr.capacity||{};
   $('#transcript-health').innerHTML=[

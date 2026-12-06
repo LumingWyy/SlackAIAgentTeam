@@ -252,15 +252,10 @@ def build_admin_app(
                 ),
                 "owner_usage": owner_usage,
                 "worktrees": worktrees,
-                "gateway": {
-                    "retained_tasks": len(task_gateway._tasks),
-                    "trusted_caller_bots": sorted(
-                        getattr(gcfg, "trusted_caller_bots", None) or {}
-                    ),
-                    "external_callers": sorted(
-                        getattr(gcfg, "external_callers", None) or {}
-                    ),
-                },
+                "gateway": task_gateway.status_snapshot(
+                    visible_agent_names={a.name for a in visible_agents},
+                    gcfg=gcfg,
+                ),
                 "agents": [a.status_snapshot() for a in visible_agents],
             }
         )

@@ -2157,6 +2157,9 @@ class SlackAgent:
                 thread_key=thread_key,
                 policies=self.caller_bot_policies,
                 tracker=self._external_bot_rounds,
+                agent_owner=self.cfg.owner,
+                goal=(structured.goal if structured else text),
+                task_id=(structured.task_id if structured else ""),
             )
             if not ext_ok:
                 await say(text=ext_denial, thread_ts=thread_ts)
@@ -2168,6 +2171,17 @@ class SlackAgent:
                 required_inputs=self.cfg.required_inputs,
                 text=text,
                 handoff=structured,
+                tracker=self._external_bot_rounds,
+                caller_id=str(
+                    event.get("bot_id") or event.get("user") or "slack"
+                ),
+                caller_kind=(
+                    "external_slack_bot"
+                    if sender == "external_bot"
+                    else sender
+                ),
+                agent_owner=self.cfg.owner,
+                thread_key=thread_key,
             )
             if preflight_receipt is not None:
                 await say(
@@ -3677,6 +3691,15 @@ class SlackAgent:
                             ),
                             handoff=latest_handoff,
                             route_snap=self._thread_routes.get(thread_key),
+                            tracker=self._external_bot_rounds,
+                            thread_key=thread_key,
+                            bot_id=latest_bot_id,
+                            input_tokens=int(
+                                (self.thread_stats.get(thread_key) or {}).get(
+                                    "input_tokens"
+                                )
+                                or 0
+                            ),
                         )
                         await self._post_result(channel, thread_ts, result)
                         if turn_ok:

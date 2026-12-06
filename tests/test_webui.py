@@ -2459,3 +2459,250 @@ def test_concurrent_cache_misses_share_one_gh_fetch(monkeypatch):
     assert calls == ["acme/live"]
     assert first["issues"] == second["issues"] and first["issues"][0]["repo"] == "acme/live"
     assert webui._issues_inflight == {}  # nothing left behind
+
+
+def test_gateway_monitor_has_three_language_labels_and_safe_cancel_action():
+    html = webui.INDEX_HTML
+    for key in (
+        "gw.title",
+        "gw.sub",
+        "gw.empty",
+        "gw.f.all",
+        "gw.f.bot",
+        "gw.f.active",
+        "gw.k.a2a",
+        "gw.k.mcp",
+        "gw.k.bot",
+        "gw.k.active",
+        "gw.k.failed",
+        "gw.k.guards",
+        "gw.k.avg",
+        "gw.k.dedup",
+        "gw.k.preflight",
+        "gw.k.denied",
+        "gw.pol.none",
+        "gw.pol.caller",
+        "gw.pol.bot",
+        "gw.pol.all",
+        "gw.pol.rounds",
+        "gw.st.submitted",
+        "gw.st.working",
+        "gw.st.completed",
+        "gw.st.failed",
+        "gw.st.canceled",
+        "gw.cancel",
+        "gw.confirm",
+        "gw.canceled",
+        "gw.dedup",
+    ):
+        assert html.count(f"'{key}':") >= 3, f"missing i18n key {key}"
+    assert 'id="gateway-section"' in html
+    assert 'id="gateway-stats"' in html
+    assert 'id="gateway-policies"' in html
+    assert 'id="gateway-tasks"' in html
+    assert "function renderGateway" in html
+    assert "function cancelGatewayTask" in html
+    assert "function doCancelGatewayTask" in html
+    assert "/api/live/gateway/tasks/" in html
+
+
+def test_live_gateway_state_scoping_and_cancel_proxy(tmp_path, monkeypatch):
+    target = tmp_path / "agents.yaml"
+    env_file = tmp_path / ".env"
+    alice_token = "alice-" + ("a" * 36)
+    admin_token = "admin-" + ("z" * 36)
+    target.write_text(
+        """
+access:
+  admins: [U01ADMIN]
+agents:
+  - name: alice_dev
+    owner: U01ALICE
+    persona: alice dev
+  - name: bob_rev
+    owner: U01BOB
+    local: false
+    persona: bob reviewer
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    env_file.write_text(
+        f"SLACK_AGENT_CONTROL_TOKEN_U01ALICE={alice_token}\n"
+        f"SLACK_AGENT_CONTROL_TOKEN_U01ADMIN={admin_token}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(webui, "AGENTS_YAML", target)
+    monkeypatch.setattr(webui, "ENV_FILE", env_file)
+    canceled_calls = []
+
+    upstream_state = {
+        "online": True,
+        "agents": [
+            {"name": "alice_dev", "owner": "U01ALICE"},
+            {"name": "bob_rev", "owner": "U01BOB"},
+        ],
+        "owner_usage": {},
+        "worktrees": [],
+        "gateway": {
+            "retained_tasks": 2,
+            "total_calls": 3,
+            "active_tasks": 1,
+            "completed_tasks": 2,
+            "failed_tasks": 0,
+            "canceled_tasks": 0,
+            "deduplicated_hits": 1,
+            "preflight_rejections": 1,
+            "authz_denials": 0,
+            "total_input_tokens": 900,
+            "avg_duration_ms": 400,
+            "by_transport": {"a2a": 1, "mcp": 1, "external_bot": 1},
+            "by_state": {
+                "submitted": 0,
+                "working": 1,
+                "completed": 2,
+                "failed": 0,
+                "canceled": 0,
+            },
+            "caller_bot_policies": [
+                {
+                    "bot_id": "B01ALICEBOT",
+                    "allowed_agents": ["alice_dev"],
+                    "max_rounds_per_thread": 3,
+                },
+                {
+                    "bot_id": "B01BOBBOT",
+                    "allowed_agents": ["bob_rev"],
+                    "max_rounds_per_thread": 2,
+                },
+            ],
+            "external_caller_policies": [
+                {
+                    "caller_id": "cursor",
+                    "allowed_agents": ["alice_dev"],
+                    "description": "IDE",
+                },
+                {
+                    "caller_id": "bob_ci",
+                    "allowed_agents": ["bob_rev"],
+                    "description": "CI",
+                },
+            ],
+            "tasks": [
+                {
+                    "task_id": "task-alice-1",
+                    "target_agent": "alice_dev",
+                    "agent_owner": "U01ALICE",
+                    "caller_id": "cursor",
+                    "transport": "mcp",
+                    "state": "working",
+                    "cancellable": True,
+                    "duration_ms": 0,
+                    "input_tokens": 300,
+                    "goal": "Implement panel",
+                },
+                {
+                    "task_id": "task-bob-2",
+                    "target_agent": "bob_rev",
+                    "agent_owner": "U01BOB",
+                    "caller_id": "bob_ci",
+                    "transport": "a2a",
+                    "state": "completed",
+                    "cancellable": False,
+                    "duration_ms": 400,
+                    "input_tokens": 600,
+                    "goal": "Secret review",
+                },
+            ],
+        },
+    }
+
+    async def h_up_state(_req):
+        return webui.web.json_response(upstream_state)
+
+    async def h_up_tasks(_req):
+        return webui.web.json_response(
+            {"ok": True, "tasks": list(upstream_state["gateway"]["tasks"])}
+        )
+
+    async def h_up_cancel(req):
+        tid = req.match_info["task_id"]
+        canceled_calls.append((tid, req.headers.get("Authorization", "")))
+        return webui.web.json_response(
+            {"ok": True, "task": {"task_id": tid, "state": "canceled"}}
+        )
+
+    async def scenario():
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        upstream = web.Application()
+        upstream.router.add_get("/state", h_up_state)
+        upstream.router.add_get("/v1/tasks", h_up_tasks)
+        upstream.router.add_post("/v1/tasks/{task_id}/cancel", h_up_cancel)
+        async with TestServer(upstream) as srv:
+            monkeypatch.setattr(webui, "ADMIN_BASE", str(srv.make_url("")))
+            async with TestClient(TestServer(webui.make_app())) as client:
+                alice_st = await (
+                    await client.get(
+                        "/api/live/state",
+                        headers={"Authorization": f"Bearer {alice_token}"},
+                    )
+                ).json()
+                admin_st = await (
+                    await client.get(
+                        "/api/live/state",
+                        headers={"Authorization": f"Bearer {admin_token}"},
+                    )
+                ).json()
+                alice_tasks = await (
+                    await client.get(
+                        "/api/live/gateway/tasks?limit=20",
+                        headers={"Authorization": f"Bearer {alice_token}"},
+                    )
+                ).json()
+                bad_cancel = await client.post(
+                    "/api/live/gateway/tasks/bad%20id!!/cancel",
+                    headers={"Authorization": f"Bearer {alice_token}"},
+                )
+                good_cancel = await client.post(
+                    "/api/live/gateway/tasks/task-alice-1/cancel",
+                    headers={"Authorization": f"Bearer {alice_token}"},
+                )
+                return (
+                    alice_st,
+                    admin_st,
+                    alice_tasks,
+                    bad_cancel.status,
+                    good_cancel.status,
+                    await good_cancel.json(),
+                )
+
+    (
+        alice_st,
+        admin_st,
+        alice_tasks,
+        bad_status,
+        good_status,
+        good_json,
+    ) = asyncio.run(scenario())
+
+    # Alice only sees her own gateway task, stats & policies (defense in depth)
+    assert [t["task_id"] for t in alice_st["gateway"]["tasks"]] == ["task-alice-1"]
+    assert alice_st["gateway"]["by_transport"] == {
+        "a2a": 0,
+        "mcp": 1,
+        "external_bot": 0,
+    }
+    assert alice_st["gateway"]["trusted_caller_bots"] == ["B01ALICEBOT"]
+    assert alice_st["gateway"]["external_callers"] == ["cursor"]
+    assert [t["task_id"] for t in alice_tasks["tasks"]] == ["task-alice-1"]
+
+    # Admin sees all tasks across owners
+    assert len(admin_st["gateway"]["tasks"]) == 2
+
+    # Cancel validates task_id and forwards control Bearer
+    assert bad_status == 400
+    assert good_status == 200
+    assert good_json["task"]["state"] == "canceled"
+    assert canceled_calls == [("task-alice-1", f"Bearer {alice_token}")]
