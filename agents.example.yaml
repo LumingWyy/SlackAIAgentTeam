@@ -22,8 +22,15 @@ defaults:
   reply_language: English
   # Task-difficulty adaptive model & reasoning-effort routing (default: false).
   # Toggle anytime via WebUI Monitor/Setup switch, Admin POST /auto_routing,
-  # or Slack `!auto <@agent> on|off|toggle|status`.
+  # or Slack `!auto <@agent> on|off|toggle|status|policy <auto|session|turn|off>`.
   auto_routing: false
+  # Prompt-cache hysteresis policy when auto_routing is enabled (default: auto):
+  #   auto    - Upgrade immediately; hold warm model/effort on easy follow-ups
+  #             when reading cache (0.1x) is cheaper than cold-writing target
+  #   session - Never step down model/effort once warmed in a thread
+  #   turn    - Re-pick per turn without cross-turn cache protection
+  #   off     - Disable prompt-cache protection completely
+  auto_routing_cache_policy: auto
   # Optional custom tier mapping (flat or per-runtime: claude / codex / openai):
   # auto_routing_tiers:
   #   claude:

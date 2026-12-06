@@ -87,8 +87,9 @@ agents:
 依頼の複雑さ（`easy` / `medium` / `hard` / `extreme`）を毎ターン判定し、スレッドのセッション継続（`resume` / `previous_response_id`）を保ったまま**モデルと推論強度（effort）を自動切替**できます：
 
 - **多言語マルチシグナル判定**：日・中・英の指示内容、コードブロック・スタックトレース、対象ファイル数、チェックリスト、`HANDOFF`、添付ファイル、文脈量を総合評価（新鮮度チェックは `easy`、自律 patrol は `hard+`）。`[difficulty:hard]` や `[難易度:低]` タグで明示指定も可能です。
+- **プロンプトキャッシュ考慮のヒステリシス制御（[`yetone/magpie`](https://github.com/yetone/magpie) 参照、`auto_routing_cache_policy`）**：難化時は即座に上位モデル・推論強度へ昇格し、簡易な追問でキャッシュが温まっている間（`>= 1,024` tokens、Claude 5分 / Codex・DeepSeek・1hキャッシュ 1時間）はキャッシュ読取コスト（`0.1x`）と小型モデルへのコールド書込＋往復再書込コスト（2スロット `PriorModelCache` 控除込み）を比較して維持判定を行い、推論強度の不要な降格によるキャッシュ破棄や要約時の別モデル再書込も防ぎます（`auto` 既定 / `session` / `turn` / `off`）。
 - **既定・カスタム階層（`auto_routing_tiers`）**：`claude` は既定で `haiku/low`・`sonnet/medium`・`opus/high`・`opus/xhigh` を自動選択し、`codex` / `openai` は推論強度（`low`〜`xhigh`）と任意の階層別モデルを切り替えます。
-- **4系統のON/OFFスイッチ（既定 `false`）**：`agents.yaml`（`defaults.auto_routing` / `agents[].auto_routing` / `AUTO_ROUTING=1`）、WebUI コンソール（監視ヘッダーの一括スイッチ・各カード個別スイッチ・構成タブ）、Slack `!auto <@agent> [status|on|off|toggle]`（変更は owner/admin のみ）、管理 API（`POST /agents/{name}/auto_routing`・`POST /auto_routing`）。
+- **4系統のON/OFFスイッチ（既定 `false`）**：`agents.yaml`（`defaults.auto_routing` / `auto_routing_cache_policy` / `AUTO_ROUTING=1`）、WebUI コンソール（監視ヘッダーの一括スイッチ・各カード個別スイッチ＋`🔒キャッシュ維持`バッジ・構成タブ）、Slack `!auto <@agent> [status|on|off|toggle|policy <auto|session|turn|off>]`（変更は owner/admin のみ）、管理 API（`POST /agents/{name}/auto_routing`・`POST /auto_routing`）。
 
 ### ローカル CLI Proxy（Grok / Antigravity など）
 
@@ -362,7 +363,7 @@ DM では人間は `@` なしで会話可能（peer の DM 引き継ぎはしな
 | `!reset <@agent>` | そのスレッドのセッション等を完全リセット |
 | `!roles <@agent>` | 現在チャンネルの agent 構成と職責（`card`、空なら persona 1 行目） |
 | `!reminders <@agent>` | スレッド内の予約リマインダー一覧 |
-| `!auto <@agent> [status\|on\|off\|toggle]` | タスク難易度自動切替の確認・ON/OFF（変更は owner/admin のみ） |
+| `!auto <@agent> [status\|on\|off\|toggle\|policy <auto\|session\|turn\|off>]` | タスク難易度自動切替およびキャッシュ維持ポリシーの確認・変更（owner/admin のみ） |
 
 ## チャンネル指針（topic / purpose）
 

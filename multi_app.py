@@ -202,11 +202,14 @@ from slack_agent_team.runtime import (
     NodeRuntimeLimiter,
     OPENAI_EFFORTS,
     OPENAI_RUNTIME_BOUNDARY,
+    DEFAULT_CACHE_TTL_SECONDS,
+    EXTENDED_CACHE_TTL_SECONDS,
     OwnerQuotaTracker,
     ProviderTokenUsage,
     QuotaReservation,
     ResolvedTurnRoute,
     RuntimeAdmission,
+    ThreadCacheState,
     apply_route_to_config,
     build_agent_system_prompt,
     build_openai_client,
@@ -214,7 +217,9 @@ from slack_agent_team.runtime import (
     claude_result_usage,
     continuation_identity,
     normalize_auto_routing_tiers,
+    normalize_cache_affinity_policy,
     normalize_openai_base_url,
+    parse_auto_command,
     parse_auto_command_mode,
     resolve_turn_route,
 )
@@ -699,6 +704,9 @@ _CURRENT_TURN_ROUTING_HINTS: ContextVar[dict[str, Any] | None] = ContextVar(
 _CURRENT_ROUTED_EXECUTION_CONFIG: ContextVar[
     AgentConfig | ExecutionConfig | None
 ] = ContextVar("current_routed_execution_config", default=None)
+_LAST_OPENAI_TURN_METRICS: ContextVar[tuple[int, int] | None] = ContextVar(
+    "last_openai_turn_metrics", default=None
+)
 
 
 # How long an operator stop waits for cancelled work to unwind before replying.
@@ -794,9 +802,10 @@ class SlackAgent:
         self._patrol_fence = FailureFence()
         # Last runtime failure category, for /state (never the error text).
         self._last_failure: dict[str, Any] | None = None
-        # Latest adaptive difficulty route decision (agent-wide + per-thread).
+        # Latest adaptive difficulty route decision & prompt-cache warmth (per-thread).
         self._last_route: dict[str, Any] | None = None
         self._thread_routes: dict[str, dict[str, Any]] = {}
+        self._thread_cache_states: dict[str, ThreadCacheState] = {}
         # (channel, trigger ts) currently showing the 📥 queued reaction.
         self._inbox_marked: set[tuple[str, str]] = set()
         # Shared across local agents in production (see main()).
@@ -973,6 +982,53 @@ class SlackAgent:
         if thread_key:
             self._thread_routes[thread_key] = payload
         return payload
+
+    def _default_cache_ttl_seconds(
+        self, runtime: str, *, base_url: str = ""
+    ) -> float:
+        """Vendor prompt-cache idle TTL (5m Claude/standard, 1h Codex/DeepSeek)."""
+        rt = (runtime or "claude").lower()
+        if rt == "codex":
+            return EXTENDED_CACHE_TTL_SECONDS
+        if rt == "openai" and "deepseek" in (base_url or "").lower():
+            return EXTENDED_CACHE_TTL_SECONDS
+        return DEFAULT_CACHE_TTL_SECONDS
+
+    def _observe_turn_cache(
+        self,
+        thread_key: str,
+        *,
+        runtime: str,
+        model: str,
+        effort: str,
+        context_tokens: int,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
+        num_steps: int = 1,
+        base_url: str = "",
+        now: float | None = None,
+    ) -> None:
+        """Record completed turn's prompt-cache warmth & step growth for a thread."""
+        if not thread_key or int(context_tokens or 0) <= 0:
+            return
+        rt = (runtime or "claude").lower()
+        state = self._thread_cache_states.get(thread_key)
+        if state is None or state.runtime != rt:
+            state = ThreadCacheState(runtime=rt)
+            self._thread_cache_states[thread_key] = state
+        state.record_answer(
+            runtime=rt,
+            model=model,
+            effort=effort,
+            context_tokens=int(context_tokens),
+            output_tokens=int(output_tokens or 0),
+            cache_read_tokens=int(cache_read_tokens or 0),
+            cache_write_1h_tokens=int(cache_write_1h_tokens or 0),
+            num_steps=max(1, int(num_steps or 1)),
+            ttl_seconds=self._default_cache_ttl_seconds(rt, base_url=base_url),
+            now=now,
+        )
 
     def _lifecycle_snapshot(self) -> AgentLifecycleSnapshot:
         active_turns = sum(1 for t in self._tasks if not t.done())
@@ -2228,9 +2284,17 @@ class SlackAgent:
             if self.cfg.auto_routing:
                 t_route = self._thread_routes.get(thread_key)
                 if t_route and t_route.get("difficulty"):
+                    kept_flag = (
+                        "🔒"
+                        if (
+                            t_route.get("kept_for_cache")
+                            or t_route.get("kept_effort_for_cache")
+                        )
+                        else ""
+                    )
                     auto_suffix = (
                         " / 自動難易度切替=ON"
-                        f"({t_route['difficulty']}:{(t_route.get('model') or 'default')}/{(t_route.get('effort') or 'default')})"
+                        f"({t_route['difficulty']}:{(t_route.get('model') or 'default')}/{(t_route.get('effort') or 'default')}{kept_flag})"
                     )
                 else:
                     auto_suffix = " / 自動難易度切替=ON"
@@ -2269,6 +2333,7 @@ class SlackAgent:
             self.thread_summaries.pop(thread_key, None)
             self.thread_stats.pop(thread_key, None)
             self._thread_routes.pop(thread_key, None)
+            self._thread_cache_states.pop(thread_key, None)
             self.seen_frontiers.clear_thread(
                 agent=self.name, channel_id=channel, thread_ts=thread_ts
             )
@@ -2333,11 +2398,12 @@ class SlackAgent:
                     thread_ts=thread_ts,
                 )
         elif command == "auto":
-            mode = parse_auto_command_mode(event.get("text", ""))
+            mode, policy_arg = parse_auto_command(event.get("text", ""))
             if mode == "invalid":
                 await say(
                     text=(
-                        f"⚙️ {self.name}: 使い方: `!auto [status|on|off|toggle]`"
+                        f"⚙️ {self.name}: 使い方: "
+                        "`!auto [status|on|off|toggle|policy <auto|session|turn|off>]`"
                     ),
                     thread_ts=thread_ts,
                 )
@@ -2349,18 +2415,35 @@ class SlackAgent:
                 recent = self._thread_routes.get(thread_key) or self._last_route
                 recent_str = ""
                 if recent and recent.get("difficulty"):
+                    kept_note = (
+                        ", cache_kept=true"
+                        if (
+                            recent.get("kept_for_cache")
+                            or recent.get("kept_effort_for_cache")
+                        )
+                        else ""
+                    )
                     recent_str = (
                         f" / 直近判定={recent['difficulty']}"
                         f"(score={recent.get('score', 0)}, "
                         f"model={recent.get('model') or '(default)'}, "
-                        f"effort={recent.get('effort') or '(default)'})"
+                        f"effort={recent.get('effort') or '(default)'}{kept_note})"
+                    )
+                c_state = self._thread_cache_states.get(thread_key)
+                cache_str = ""
+                if c_state is not None and c_state.model:
+                    snap = c_state.to_dict()
+                    cache_str = (
+                        f" / cache={'warm' if snap['warm'] else 'cold'}"
+                        f"({c_state.model}:{c_state.context_tokens}tok)"
                     )
                 await say(
                     text=(
                         f"⚙️ {self.name}: 自動難易度切替={state_label} / "
+                        f"cache_policy={self.cfg.auto_routing_cache_policy} / "
                         f"runtime={self.cfg.runtime} / "
                         f"base_model={base_model} / "
-                        f"base_effort={base_effort}{recent_str}"
+                        f"base_effort={base_effort}{cache_str}{recent_str}"
                     ),
                     thread_ts=thread_ts,
                 )
@@ -2370,6 +2453,21 @@ class SlackAgent:
                     text=(
                         f"⛔ {self.name}: !auto is restricted to the agent "
                         "owner or a project admin."
+                    ),
+                    thread_ts=thread_ts,
+                )
+                return
+            if mode == "policy":
+                async with self._pending_config_lock:
+                    self.set_auto_routing(
+                        bool(self.cfg.auto_routing),
+                        cache_policy=policy_arg,
+                    )
+                await say(
+                    text=(
+                        f"⚙️ {self.name}: キャッシュ維持ポリシーを "
+                        f"`{self.cfg.auto_routing_cache_policy}` にしました "
+                        f"(自動難易度切替={'ON' if self.cfg.auto_routing else 'OFF'})"
                     ),
                     thread_ts=thread_ts,
                 )
@@ -2385,7 +2483,8 @@ class SlackAgent:
                 text=(
                     f"⚙️ {self.name}: 自動難易度切替を "
                     f"{'ON' if target else 'OFF'} にしました "
-                    f"(runtime={self.cfg.runtime}, "
+                    f"(cache_policy={self.cfg.auto_routing_cache_policy}, "
+                    f"runtime={self.cfg.runtime}, "
                     f"base_model={self.effective_model() or '(default)'}, "
                     f"base_effort={self.cfg.effort or '(default)'})"
                 ),
@@ -2518,6 +2617,7 @@ class SlackAgent:
             self.thread_stats.pop(key, None)
             self.thread_summaries.pop(key, None)
             self._thread_routes.pop(key, None)
+            self._thread_cache_states.pop(key, None)
             # Safe to forget: swept threads hold no lock, so no in-flight turn is
             # holding a snapshot of this counter.
             self._thread_gen.pop(key, None)
@@ -4717,6 +4817,7 @@ class SlackAgent:
                 self.sessions.pop(thread_key, None)
                 self.thread_summaries[thread_key] = det_summary
                 self.thread_stats.pop(thread_key, None)
+                self._thread_cache_states.pop(thread_key, None)
                 if self._store is not None:
                     (
                         workspace_mode,
@@ -4774,12 +4875,26 @@ class SlackAgent:
             )
             current_session = self.sessions[thread_key]
             rollover_generation = self._turn_generation(thread_key)
+            # Magpie compactStays: summarize on the warm model holding the 60K+
+            # session prefix so summarization reads from cache at 0.1x rather
+            # than cold-writing the entire session onto a different default model.
+            c_state = self._thread_cache_states.get(thread_key)
+            summary_model = (
+                c_state.model
+                if (
+                    c_state is not None
+                    and c_state.runtime == "claude"
+                    and c_state.is_warm(time.time(), current_tokens=input_tokens)
+                )
+                else (active_config.claude_model or None)
+            )
             options = ClaudeAgentOptions(
                 cwd=execution_path,
                 allowed_tools=[],
                 permission_mode="default",
                 max_turns=1,
                 resume=current_session,
+                model=summary_model,
             )
             summary = ""
             provider_usage: ProviderTokenUsage | None = None
@@ -4856,6 +4971,7 @@ class SlackAgent:
             self.sessions.pop(thread_key, None)
             self.thread_summaries[thread_key] = summary
             self.thread_stats.pop(thread_key, None)
+            self._thread_cache_states.pop(thread_key, None)
             if self._store is not None:
                 (
                     workspace_mode,
@@ -5198,6 +5314,10 @@ class SlackAgent:
     ) -> str:
         base_config = self._active_execution_config()
         hints = _CURRENT_TURN_ROUTING_HINTS.get() or {}
+        cache_state = (
+            self._thread_cache_states.get(thread_key) if thread_key else None
+        )
+        prev_stats = (self.thread_stats.get(thread_key) or {}) if thread_key else {}
         route = resolve_turn_route(
             base_config,
             instruction=str(hints.get("instruction") or ""),
@@ -5210,13 +5330,17 @@ class SlackAgent:
                 hints.get("is_freshness_recheck", False)
             ),
             is_patrol=bool(hints.get("is_patrol", False)),
+            cache_state=cache_state,
+            current_tokens=int(prev_stats.get("input_tokens") or 0),
         )
         active_config = apply_route_to_config(base_config, route)
         route_payload = self._record_route(route, thread_key=thread_key)
-        if route.auto_routing and route.changed:
+        if route.auto_routing and (
+            route.changed or route.kept_for_cache or route.kept_effort_for_cache
+        ):
             logger.info(
-                "agent %s auto-routed thread=%s difficulty=%s(score=%d) "
-                "model=%r->%r effort=%r->%r",
+                "agent %s auto-routed thread=%s difficulty=%s(score=%.2f) "
+                "model=%r->%r effort=%r->%r kept_cache=%s reason=%s",
                 self.name,
                 thread_key,
                 route.difficulty,
@@ -5225,6 +5349,8 @@ class SlackAgent:
                 route.model,
                 route.base_effort,
                 route.effort,
+                route.kept_for_cache or route.kept_effort_for_cache,
+                route.cache_reason or "none",
             )
         kernel = self._oar_kernel(thread_key, runtime=active_config.runtime)
         kernel.append_frame("route_selected", route_payload)
@@ -5541,6 +5667,16 @@ class SlackAgent:
             "input_tokens": input_tokens,
             "num_turns": 0,
         }
+        self._observe_turn_cache(
+            thread_key,
+            runtime="codex",
+            model=active_config.codex_model or "codex-default",
+            effort=active_config.effort,
+            context_tokens=input_tokens,
+            output_tokens=usage.output_tokens,
+            cache_read_tokens=usage.cache_tokens,
+            num_steps=1,
+        )
         return result_text or CODEX_EMPTY_REPLY
 
     def _codex_turn_usage(
@@ -5680,6 +5816,7 @@ class SlackAgent:
                 and getattr(usage, "input_tokens", None) is not None
                 and output_marker is not None
             )
+        _LAST_OPENAI_TURN_METRICS.set((output_tokens, cache_tokens))
         self._settle_quota_usage(
             ProviderTokenUsage(
                 input_tokens=input_tokens,
@@ -5707,16 +5844,21 @@ class SlackAgent:
     ) -> str:
         """Run one OpenAI Responses API turn with response-id continuation."""
         active_config = self._active_execution_config()
-        result_text, response_id, input_tokens = (
-            await self._run_openai_response(
-                prompt,
-                system_prompt=self._openai_system_prompt(
-                    allowed_agent_names, project_id
-                ),
-                previous_response_id=self.sessions.get(thread_key),
-                config=active_config,
+        metrics_token = _LAST_OPENAI_TURN_METRICS.set(None)
+        try:
+            result_text, response_id, input_tokens = (
+                await self._run_openai_response(
+                    prompt,
+                    system_prompt=self._openai_system_prompt(
+                        allowed_agent_names, project_id
+                    ),
+                    previous_response_id=self.sessions.get(thread_key),
+                    config=active_config,
+                )
             )
-        )
+            out_tok, cache_tok = _LAST_OPENAI_TURN_METRICS.get() or (0, 0)
+        finally:
+            _LAST_OPENAI_TURN_METRICS.reset(metrics_token)
         if gen != self._turn_generation(thread_key):
             logger.warning(
                 "agent %s discarding openai response id "
@@ -5731,6 +5873,17 @@ class SlackAgent:
             "input_tokens": input_tokens,
             "num_turns": 1,
         }
+        self._observe_turn_cache(
+            thread_key,
+            runtime="openai",
+            model=active_config.openai_model or DEFAULT_OPENAI_MODEL,
+            effort=active_config.effort,
+            context_tokens=input_tokens,
+            output_tokens=out_tok,
+            cache_read_tokens=cache_tok,
+            num_steps=1,
+            base_url=active_config.openai_base_url,
+        )
         return result_text or OPENAI_EMPTY_REPLY
 
     async def _run_claude(
@@ -5787,6 +5940,8 @@ class SlackAgent:
         pending_session = ""
         pending_stats: dict[str, int] | None = None
         provider_usage: ProviderTokenUsage | None = None
+        cache_read_tokens = 0
+        cache_write_1h_tokens = 0
         signals = TurnSignals()
         await self._pace_turn_start()
         self._mark_quota_runtime_started()
@@ -5816,6 +5971,19 @@ class SlackAgent:
                                 getattr(message, "num_turns", 0) or 0
                             ),
                         }
+                        cache_read_tokens = int(
+                            usage.get("cache_read_input_tokens") or 0
+                        )
+                        cache_creation = usage.get("cache_creation")
+                        cache_write_1h_tokens = int(
+                            usage.get("ephemeral_1h_input_tokens")
+                            or (
+                                cache_creation.get("ephemeral_1h_input_tokens")
+                                if isinstance(cache_creation, dict)
+                                else 0
+                            )
+                            or 0
+                        )
                         provider_usage = claude_result_usage(usage)
         except asyncio.CancelledError:
             self._keep_stopped_session(thread_key, gen, pending_session)
@@ -5856,6 +6024,25 @@ class SlackAgent:
             self.sessions[thread_key] = pending_session
         if pending_stats is not None:
             self.thread_stats[thread_key] = pending_stats
+            self._observe_turn_cache(
+                thread_key,
+                runtime="claude",
+                model=(
+                    active_config.claude_model
+                    or self.cfg.claude_model
+                    or "sonnet"
+                ),
+                effort=self._claude_effort(active_config) or "",
+                context_tokens=pending_stats["input_tokens"],
+                output_tokens=(
+                    provider_usage.output_tokens
+                    if provider_usage is not None
+                    else 0
+                ),
+                cache_read_tokens=cache_read_tokens,
+                cache_write_1h_tokens=cache_write_1h_tokens,
+                num_steps=max(1, pending_stats["num_turns"]),
+            )
         return result_text or CLAUDE_EMPTY_REPLY
 
     def effective_model(self) -> str:
@@ -5923,6 +6110,8 @@ class SlackAgent:
             self._config_gen += 1
             self.sessions.clear()
             self.thread_stats.clear()
+            self._thread_routes.clear()
+            self._thread_cache_states.clear()
             for k in self.oar_kernels.values():
                 k.control("dispose")
             self.oar_kernels.clear()
@@ -5946,11 +6135,18 @@ class SlackAgent:
         enabled: bool,
         *,
         tiers: dict[str, Any] | None = None,
+        cache_policy: str | None = None,
     ) -> None:
-        """Hot-swap task-difficulty automatic model/effort routing switch."""
+        """Hot-swap task-difficulty automatic model/effort routing & cache policy."""
         if not isinstance(enabled, bool):
             raise ValueError(f"auto_routing must be a boolean: {enabled!r}")
         updates: dict[str, Any] = {"auto_routing": enabled}
+        if cache_policy is not None:
+            normalized_policy = normalize_cache_affinity_policy(
+                cache_policy, agent_name=self.name
+            )
+            self.cfg.auto_routing_cache_policy = normalized_policy
+            updates["auto_routing_cache_policy"] = normalized_policy
         if tiers is not None:
             normalized_tiers = normalize_auto_routing_tiers(
                 tiers, agent_name=self.name
@@ -5960,7 +6156,10 @@ class SlackAgent:
         self.cfg.auto_routing = enabled
         self._record_immediate_config_write(updates)
         logger.info(
-            "agent %s auto_routing switched to %s", self.name, enabled
+            "agent %s auto_routing switched to %s (cache_policy=%s)",
+            self.name,
+            enabled,
+            self.cfg.auto_routing_cache_policy,
         )
 
     def set_reply_language(self, language: str) -> None:
@@ -6155,6 +6354,7 @@ class SlackAgent:
         self.sessions.clear()
         self.thread_stats.clear()
         self._thread_routes.clear()
+        self._thread_cache_states.clear()
         self._clear_persisted_sessions()
         logger.info("agent %s sessions restarted (cleared=%d)", self.name, count)
         return count
@@ -6228,10 +6428,15 @@ class SlackAgent:
             "reply_language",
             "effort",
             "auto_routing",
+            "auto_routing_cache_policy",
             "auto_routing_tiers",
             "skills",
         )
-        optional_live_keys = {"auto_routing", "auto_routing_tiers"}
+        optional_live_keys = {
+            "auto_routing",
+            "auto_routing_cache_policy",
+            "auto_routing_tiers",
+        }
         restart_keys = (
             "patrol_interval",
             "owner_user_id",
@@ -6612,6 +6817,14 @@ class SlackAgent:
         ):
             self.cfg.auto_routing = bool(fields["auto_routing"])
         if (
+            "auto_routing_cache_policy" in fields
+            and fields["auto_routing_cache_policy"]
+            != self.cfg.auto_routing_cache_policy
+        ):
+            self.cfg.auto_routing_cache_policy = normalize_cache_affinity_policy(
+                fields["auto_routing_cache_policy"], agent_name=self.name
+            )
+        if (
             "auto_routing_tiers" in fields
             and fields["auto_routing_tiers"] != self.cfg.auto_routing_tiers
         ):
@@ -6671,6 +6884,11 @@ class SlackAgent:
                         if key in self._thread_routes
                         else None
                     ),
+                    "cache_state": (
+                        self._thread_cache_states[key].to_dict()
+                        if key in self._thread_cache_states
+                        else None
+                    ),
                 }
             )
         return {
@@ -6682,6 +6900,7 @@ class SlackAgent:
             "reply_language": self.cfg.reply_language,
             "effort": self.cfg.effort,
             "auto_routing": self.cfg.auto_routing,
+            "auto_routing_cache_policy": self.cfg.auto_routing_cache_policy,
             "auto_routing_tiers": copy.deepcopy(self.cfg.auto_routing_tiers),
             "last_route": (
                 dict(self._last_route) if self._last_route is not None else None

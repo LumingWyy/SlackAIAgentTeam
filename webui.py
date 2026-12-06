@@ -521,6 +521,11 @@ async def h_state(request: web.Request) -> web.Response:
             auto_routing = bool(defaults.get("auto_routing"))
         else:
             auto_routing = False
+        cache_policy = str(
+            entry.get("auto_routing_cache_policy")
+            or defaults.get("auto_routing_cache_policy")
+            or "auto"
+        ).strip().lower()
         agents.append(
             {
                 "name": entry.get("name"),
@@ -528,6 +533,7 @@ async def h_state(request: web.Request) -> web.Response:
                 "runtime": entry.get("runtime") or default_runtime,
                 "optional": bool(entry.get("optional", False)),
                 "auto_routing": auto_routing,
+                "auto_routing_cache_policy": cache_policy,
                 "auto_routing_tiers": (
                     entry.get("auto_routing_tiers")
                     or defaults.get("auto_routing_tiers")
@@ -671,6 +677,12 @@ async def h_save_agent(request: web.Request) -> web.Response:
                 entry[key] = int(value) if key == "max_turns" else str(value)
         if "auto_routing" in body:
             entry["auto_routing"] = bool(body.get("auto_routing"))
+        if "auto_routing_cache_policy" in body:
+            cp = str(body.get("auto_routing_cache_policy") or "").strip().lower()
+            if cp:
+                entry["auto_routing_cache_policy"] = cp
+            else:
+                entry.pop("auto_routing_cache_policy", None)
         if "auto_routing_tiers" in body:
             tiers = body.get("auto_routing_tiers")
             if isinstance(tiers, dict) and tiers:
@@ -695,13 +707,29 @@ async def h_update_agent_auto_routing(request: web.Request) -> web.Response:
     if _require_agent_access(request, name, raw) is None:
         return web.json_response({"ok": False, "error": "unknown agent"}, status=404)
     body = await request.json()
-    enabled = bool(body.get("enabled", body.get("auto_routing", False)))
     async with _CONFIG_LOCK:
         raw = read_yaml()
         entry = _require_agent_access(request, name, raw)
         if entry is None:
             return web.json_response({"ok": False, "error": "unknown agent"}, status=404)
+        enabled = bool(
+            body.get(
+                "enabled",
+                body.get("auto_routing", entry.get("auto_routing", False)),
+            )
+        )
         entry["auto_routing"] = enabled
+        if "auto_routing_cache_policy" in body or "cache_policy" in body:
+            cp = str(
+                body.get(
+                    "auto_routing_cache_policy", body.get("cache_policy")
+                )
+                or ""
+            ).strip().lower()
+            if cp:
+                entry["auto_routing_cache_policy"] = cp
+            else:
+                entry.pop("auto_routing_cache_policy", None)
         if "auto_routing_tiers" in body:
             tiers = body.get("auto_routing_tiers")
             if isinstance(tiers, dict) and tiers:
@@ -710,7 +738,14 @@ async def h_update_agent_auto_routing(request: web.Request) -> web.Response:
                 entry.pop("auto_routing_tiers", None)
         write_yaml(raw)
     return web.json_response(
-        {"ok": True, "auto_routing": enabled, "reload": await _admin_reload()}
+        {
+            "ok": True,
+            "auto_routing": enabled,
+            "auto_routing_cache_policy": entry.get(
+                "auto_routing_cache_policy", "auto"
+            ),
+            "reload": await _admin_reload(),
+        }
     )
 
 
@@ -1851,6 +1886,9 @@ def _auto_routing_yaml_updates(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     updates: dict[str, Any] = {"auto_routing": bool(data.get("auto_routing"))}
+    cache_policy = data.get("auto_routing_cache_policy")
+    if isinstance(cache_policy, str) and cache_policy:
+        updates["auto_routing_cache_policy"] = cache_policy
     tiers = data.get("auto_routing_tiers")
     if isinstance(tiers, dict) and tiers:
         updates["auto_routing_tiers"] = tiers
@@ -1877,13 +1915,19 @@ async def h_live_set_all_auto_routing(request: web.Request) -> web.Response:
         if status == 200 and isinstance(data, dict) and data.get("ok"):
             try:
                 enabled = bool(data.get("auto_routing"))
+                cache_policy = data.get("auto_routing_cache_policy")
                 updated_set = set(data.get("updated_agents") or [])
                 raw = read_yaml()
                 if _principal(request).is_admin or _principal(request).legacy:
-                    raw.setdefault("defaults", {})["auto_routing"] = enabled
+                    defs = raw.setdefault("defaults", {})
+                    defs["auto_routing"] = enabled
+                    if isinstance(cache_policy, str) and cache_policy:
+                        defs["auto_routing_cache_policy"] = cache_policy
                 for entry in raw.get("agents") or []:
                     if entry.get("name") in updated_set:
                         entry["auto_routing"] = enabled
+                        if isinstance(cache_policy, str) and cache_policy:
+                            entry["auto_routing_cache_policy"] = cache_policy
                 write_yaml(raw)
                 data["persisted"] = True
             except Exception as exc:

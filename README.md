@@ -87,12 +87,13 @@ Model and runtime can be **hot-swapped** on the webui Monitor tab while running 
 Each agent can dynamically switch **both model and reasoning effort** per turn based on task difficulty (`easy` / `medium` / `hard` / `extreme`) while keeping existing thread sessions (`resume` / `previous_response_id`) intact:
 
 - **Multi-signal difficulty classifier**: scores prompts across English / 中文 / 日本語 semantics, code fences, stack traces, file/PR references, multi-step checklists, structured `HANDOFF` envelopes, attachments, and thread depth (freshness rechecks route to `easy`; autonomous patrol routes to `hard+`). Explicit tags such as `[difficulty:hard]`, `[tier:easy]`, or `[难度:极高]` override heuristics for that turn.
+- **Prompt-cache hysteresis (`auto_routing_cache_policy`, inspired by [`yetone/magpie`](https://github.com/yetone/magpie))**: escalates to stronger models/efforts immediately, while holding a warm model and reasoning effort (`>= 1,024` tokens; 5m TTL for Claude/standard API, 1h TTL for Codex/DeepSeek & 1h ephemeral cache) on easy follow-ups whenever reading warm cache (`0.1x`) beats cold-writing the prefix onto a smaller model plus round-trip return cost (accounting for 2-slot `PriorModelCache` credits), and runs context-rollover summarization on the warm model before resetting cache state. Policies: `auto` (default break-even), `session`, `turn`, `off`.
 - **Default & custom tiers (`auto_routing_tiers`)**: `claude` defaults to `haiku/low` (`easy`), `sonnet/medium` (`medium`), `opus/high` (`hard`), and `opus/xhigh` (`extreme`); `codex` and `openai` dynamically scale reasoning effort (`low` → `xhigh`) and support custom per-tier models in `defaults.auto_routing_tiers` or `agents[].auto_routing_tiers`.
 - **Toggle switches everywhere (default `false`)**:
-  1. `agents.yaml` (`defaults.auto_routing`, `agents[].auto_routing`, or `AUTO_ROUTING=1`)
-  2. WebUI Console: global batch switch in Monitor header, per-agent switch + live route badge on Monitor cards, and Setup tab toggles (persisted to `agents.yaml`)
-  3. Slack ops command: `!auto <@agent> [status|on|off|toggle]` (mutations restricted to owner/project admin)
-  4. Admin HTTP API: `POST /agents/{name}/auto_routing` and `POST /auto_routing`
+  1. `agents.yaml` (`defaults.auto_routing`, `auto_routing_cache_policy`, or `AUTO_ROUTING=1` / `AUTO_ROUTING_CACHE_POLICY=auto`)
+  2. WebUI Console: global batch switch in Monitor header, per-agent switch + live route / `🔒cache-kept` badge on Monitor cards, and Setup tab toggles (persisted to `agents.yaml`)
+  3. Slack ops command: `!auto <@agent> [status|on|off|toggle|policy <auto|session|turn|off>]` (mutations restricted to owner/project admin)
+  4. Admin HTTP API: `POST /agents/{name}/auto_routing` and `POST /auto_routing` (supports `cache_policy`)
 
 ### Local CLI Proxy (Grok / Antigravity / …)
 
@@ -427,7 +428,7 @@ Mention the target agent with a command (**no** turn-budget cost; does **not** t
 | `!reset <@agent>` | Full reset of session, stats, and summary for that thread |
 | `!roles <@agent>` | Current-channel agent roster + role summaries (`card`, or persona first line if card is empty) |
 | `!reminders <@agent>` | List armed thread reminders |
-| `!auto <@agent> [status\|on\|off\|toggle]` | Inspect or toggle task-difficulty auto model/effort routing (owner/admin to mutate) |
+| `!auto <@agent> [status\|on\|off\|toggle\|policy <auto\|session\|turn\|off>]` | Inspect or toggle task-difficulty auto routing & prompt-cache policy (owner/admin to mutate) |
 
 Example: `!status <@U_DEV>`. Mainly for humans and `dx`.
 

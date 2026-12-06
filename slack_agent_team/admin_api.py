@@ -383,14 +383,32 @@ def build_admin_app(
             if "auto_routing_tiers" in body
             else body.get("tiers")
         )
+        policy_present = (
+            "auto_routing_cache_policy" in body or "cache_policy" in body
+        )
+        policy_raw = (
+            body.get("auto_routing_cache_policy")
+            if "auto_routing_cache_policy" in body
+            else body.get("cache_policy")
+        )
+        has_bool_field = any(
+            k in body for k in ("toggle", "enabled", "auto_routing")
+        )
         try:
             async with agent._pending_config_lock:
-                enabled = _coerce_bool_payload(
-                    body, current=bool(agent.cfg.auto_routing)
+                enabled = (
+                    _coerce_bool_payload(
+                        body, current=bool(agent.cfg.auto_routing)
+                    )
+                    if has_bool_field or not (tiers_present or policy_present)
+                    else bool(agent.cfg.auto_routing)
                 )
                 agent.set_auto_routing(
                     enabled,
                     tiers=tiers_raw if tiers_present else None,
+                    cache_policy=(
+                        str(policy_raw) if policy_present else None
+                    ),
                 )
         except (ValueError, RuntimeError) as exc:
             return aio_web.json_response({"ok": False, "error": str(exc)})
@@ -398,6 +416,9 @@ def build_admin_app(
             {
                 "ok": True,
                 "auto_routing": agent.cfg.auto_routing,
+                "auto_routing_cache_policy": (
+                    agent.cfg.auto_routing_cache_policy
+                ),
                 "auto_routing_tiers": agent.cfg.auto_routing_tiers,
             }
         )
@@ -418,20 +439,47 @@ def build_admin_app(
             return aio_web.json_response(
                 {"ok": False, "error": "JSON object body required"}
             )
+        policy_present = (
+            "auto_routing_cache_policy" in body or "cache_policy" in body
+        )
+        policy_raw = (
+            body.get("auto_routing_cache_policy")
+            if "auto_routing_cache_policy" in body
+            else body.get("cache_policy")
+        )
+        has_bool_field = any(
+            k in body for k in ("toggle", "enabled", "auto_routing")
+        )
         all_enabled = bool(visible_agents) and all(
             bool(a.cfg.auto_routing) for a in visible_agents
         )
         try:
-            enabled = _coerce_bool_payload(body, current=all_enabled)
+            enabled = (
+                _coerce_bool_payload(body, current=all_enabled)
+                if has_bool_field or not policy_present
+                else all_enabled
+            )
             for agent in visible_agents:
                 async with agent._pending_config_lock:
-                    agent.set_auto_routing(enabled)
+                    agent.set_auto_routing(
+                        enabled
+                        if has_bool_field or not policy_present
+                        else bool(agent.cfg.auto_routing),
+                        cache_policy=(
+                            str(policy_raw) if policy_present else None
+                        ),
+                    )
         except (ValueError, RuntimeError) as exc:
             return aio_web.json_response({"ok": False, "error": str(exc)})
         return aio_web.json_response(
             {
                 "ok": True,
                 "auto_routing": enabled,
+                "auto_routing_cache_policy": (
+                    visible_agents[0].cfg.auto_routing_cache_policy
+                    if visible_agents and policy_present
+                    else None
+                ),
                 "updated_agents": [a.name for a in visible_agents],
             }
         )

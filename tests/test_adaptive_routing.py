@@ -21,10 +21,16 @@ from multi_app import (
 )
 from multi_core import TurnBudget, parse_command
 from slack_agent_team.runtime.adaptive_router import (
+    DEFAULT_CACHE_TTL_SECONDS,
+    EXTENDED_CACHE_TTL_SECONDS,
+    ThreadCacheState,
     assess_task_difficulty,
+    estimate_switch_cost,
     extract_task_instruction,
     merge_auto_routing_tiers,
     normalize_auto_routing_tiers,
+    normalize_cache_affinity_policy,
+    parse_auto_command,
     parse_auto_command_mode,
     resolve_turn_route,
 )
@@ -583,3 +589,513 @@ def test_admin_api_and_webui_auto_routing_switches_persist_yaml(tmp_path, monkey
                 assert rev_entry["auto_routing"] is False
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# 5. Magpie-inspired Prompt-Cache Hysteresis (keepsMember, keepsEffort, compactStays)
+# ---------------------------------------------------------------------------
+
+
+def test_warm_cache_holds_strong_model_on_short_easy_followup_and_moves_when_amortized():
+    cfg = SimpleNamespace(
+        runtime="claude",
+        claude_model="sonnet",
+        effort="",
+        auto_routing=True,
+        auto_routing_cache_policy="auto",
+        auto_routing_tiers={},
+    )
+    t0 = 1_700_000_000.0
+    state = ThreadCacheState(runtime="claude")
+    state.record_answer(
+        runtime="claude",
+        model="opus",
+        effort="high",
+        context_tokens=42_000,
+        output_tokens=400,
+        cache_read_tokens=38_000,
+        num_steps=2,
+        ttl_seconds=DEFAULT_CACHE_TTL_SECONDS,
+        now=t0,
+    )
+
+    # 1) Easy follow-up 45s later: reading 42K cached tokens on opus (0.1x)
+    #    is cheaper than cold-writing 42K on haiku + return rewrite penalty!
+    route_hold = resolve_turn_route(
+        cfg,
+        instruction="收到，顺便把 README 里的拼写 typo 改一下",
+        cache_state=state,
+        current_tokens=42_000,
+        now=t0 + 45.0,
+    )
+    assert route_hold.difficulty == "easy"
+    assert route_hold.model == "opus"
+    assert route_hold.wanted_model == "haiku"
+    assert route_hold.effort == "high"
+    assert route_hold.wanted_effort == "low"
+    assert route_hold.kept_for_cache is True
+    assert route_hold.kept_effort_for_cache is True
+    assert route_hold.cache_warm is True
+    assert route_hold.cache_reason == "cache_cost"
+    assert route_hold.stay_cost_usd is not None
+    assert route_hold.move_cost_usd is not None
+    assert route_hold.stay_cost_usd <= route_hold.move_cost_usd
+    assert "cache_kept_model" in route_hold.signals
+    assert "cache_kept_effort" in route_hold.signals
+
+    # 2) Long multi-step turn (k=18 steps) amortizes cold-write -> steps down!
+    route_amortized = resolve_turn_route(
+        cfg,
+        instruction="收到，顺便把 README 里的拼写 typo 改一下",
+        cache_state=state,
+        current_tokens=42_000,
+        expected_steps=18.0,
+        now=t0 + 45.0,
+    )
+    assert route_amortized.model == "haiku"
+    assert route_amortized.effort == "low"
+    assert route_amortized.kept_for_cache is False
+    assert route_amortized.cache_reason == "amortized_move"
+    assert route_amortized.move_cost_usd < route_amortized.stay_cost_usd  # type: ignore[operator]
+
+    # 3) Short context (< 1024 tokens) is too small to cache -> immediate step-down
+    short_state = ThreadCacheState(runtime="claude")
+    short_state.record_answer(
+        runtime="claude",
+        model="opus",
+        effort="high",
+        context_tokens=600,
+        output_tokens=100,
+        num_steps=1,
+        now=t0,
+    )
+    route_short = resolve_turn_route(
+        cfg,
+        instruction="谢谢",
+        cache_state=short_state,
+        current_tokens=600,
+        now=t0 + 10.0,
+    )
+    assert route_short.model == "haiku"
+    assert route_short.kept_for_cache is False
+    assert route_short.cache_reason == "short_context"
+
+
+def test_ttl_expiry_1h_ephemeral_cache_compaction_and_prior_model_slot():
+    cfg = SimpleNamespace(
+        runtime="claude",
+        claude_model="sonnet",
+        effort="",
+        auto_routing=True,
+        auto_routing_cache_policy="auto",
+        auto_routing_tiers={},
+    )
+    t0 = 1_700_100_000.0
+
+    # A) 2-slot PriorModelCache: haiku (36K) -> opus (40K) -> easy follow-up
+    state = ThreadCacheState(runtime="claude")
+    state.record_answer(
+        runtime="claude",
+        model="haiku",
+        effort="low",
+        context_tokens=36_000,
+        output_tokens=200,
+        num_steps=1,
+        now=t0,
+    )
+    state.record_answer(
+        runtime="claude",
+        model="opus",
+        effort="high",
+        context_tokens=40_000,
+        output_tokens=400,
+        num_steps=2,
+        now=t0 + 20.0,
+    )
+    assert state.prior is not None
+    assert state.prior.model == "haiku"
+    est_with_prior = estimate_switch_cost(
+        state,
+        target_model="haiku",
+        target_effort="low",
+        runtime="claude",
+        current_tokens=40_000,
+        now=t0 + 40.0,
+    )
+    assert est_with_prior.cached_on_target_tokens == 36_000
+
+    # B) Standard 5m TTL expiry -> steps down cleanly after 310s idle
+    route_cold = resolve_turn_route(
+        cfg,
+        instruction="好的",
+        cache_state=state,
+        current_tokens=40_000,
+        now=t0 + 20.0 + 310.0,
+    )
+    assert route_cold.cache_warm is False
+    assert route_cold.model == "haiku"
+    assert route_cold.effort == "low"
+    assert route_cold.cache_reason == "cold_ttl"
+
+    # C) 1-hour ephemeral cache (ephemeral_1h_input_tokens) stays warm at 30m!
+    hour_state = ThreadCacheState(runtime="claude")
+    hour_state.record_answer(
+        runtime="claude",
+        model="opus",
+        effort="high",
+        context_tokens=45_000,
+        output_tokens=300,
+        cache_read_tokens=10_000,
+        cache_write_1h_tokens=35_000,
+        num_steps=1,
+        ttl_seconds=DEFAULT_CACHE_TTL_SECONDS,
+        now=t0,
+    )
+    assert hour_state.hour_cache_tokens == 45_000
+    route_30m = resolve_turn_route(
+        cfg,
+        instruction="收到",
+        cache_state=hour_state,
+        current_tokens=45_000,
+        now=t0 + 1800.0,
+    )
+    assert route_30m.cache_warm is True
+    assert route_30m.model == "opus"
+    assert route_30m.kept_for_cache is True
+
+    # Refreshing 1h cache by reading >= hour_cache_tokens extends window
+    hour_state.record_answer(
+        runtime="claude",
+        model="opus",
+        effort="high",
+        context_tokens=46_000,
+        cache_read_tokens=45_000,
+        num_steps=1,
+        now=t0 + 2400.0,
+    )
+    assert hour_state.is_warm(t0 + 5000.0, current_tokens=46_000) is True
+
+    # Compaction shrinks current_tokens below half -> cacheWarm=False -> step down!
+    route_compacted = resolve_turn_route(
+        cfg,
+        instruction="收到",
+        cache_state=hour_state,
+        current_tokens=8_000,
+        now=t0 + 2500.0,
+    )
+    assert route_compacted.cache_warm is False
+    assert route_compacted.model == "haiku"
+    assert route_compacted.cache_reason == "compacted"
+
+
+def test_keeps_effort_monotonic_while_warm_and_immediate_upgrade_or_override():
+    cfg = SimpleNamespace(
+        runtime="openai",
+        openai_model="gpt-5.6-sol",
+        effort="medium",
+        auto_routing=True,
+        auto_routing_cache_policy="auto",
+        auto_routing_tiers={},
+    )
+    t0 = 1_700_200_000.0
+    state = ThreadCacheState(runtime="openai")
+    state.record_answer(
+        runtime="openai",
+        model="gpt-5.6-sol",
+        effort="high",
+        context_tokens=32_000,
+        output_tokens=300,
+        ttl_seconds=EXTENDED_CACHE_TTL_SECONDS,
+        now=t0,
+    )
+
+    # 1) Easy follow-up on same model holds effort="high" so reasoning-keyed cache stays warm
+    easy_followup = resolve_turn_route(
+        cfg,
+        instruction="ok thanks",
+        cache_state=state,
+        current_tokens=32_000,
+        now=t0 + 120.0,
+    )
+    assert easy_followup.model == "gpt-5.6-sol"
+    assert easy_followup.effort == "high"
+    assert easy_followup.wanted_effort == "low"
+    assert easy_followup.kept_effort_for_cache is True
+    assert easy_followup.cache_reason == "cache_effort"
+
+    # 2) Harder (extreme) follow-up escalates effort immediately: high -> xhigh
+    hard_escalation = resolve_turn_route(
+        cfg,
+        instruction=(
+            "紧急排查分布式架构死锁 + race condition + 内存泄漏 + 安全绕过漏洞：\n"
+            "Traceback (most recent call last):\n"
+            "```python\nraise RuntimeError('deadlock')\n```\n"
+            "1. multi_app.py\n2. worktree_manager.py\n3. control_auth.py\n4. state_store.py\n5. webui.py"
+        ),
+        context_chars=8000,
+        has_handoff=True,
+        cache_state=state,
+        current_tokens=32_000,
+        now=t0 + 130.0,
+    )
+    assert hard_escalation.difficulty == "extreme"
+    assert hard_escalation.effort == "xhigh"
+    assert hard_escalation.kept_effort_for_cache is False
+
+    # 3) Explicit tag [difficulty:easy] bypasses cache hold
+    explicit_down = resolve_turn_route(
+        cfg,
+        instruction="[difficulty:easy] quick check",
+        cache_state=state,
+        current_tokens=32_000,
+        now=t0 + 140.0,
+    )
+    assert explicit_down.effort == "low"
+    assert explicit_down.kept_effort_for_cache is False
+    assert explicit_down.cache_reason == "explicit_override"
+
+    # 4) Policy "turn" / "off" allows immediate step-down even when warm;
+    #    policy "session" holds even after TTL expires!
+    cfg_turn = SimpleNamespace(**{**cfg.__dict__, "auto_routing_cache_policy": "turn"})
+    r_turn = resolve_turn_route(
+        cfg_turn,
+        instruction="ok",
+        cache_state=state,
+        current_tokens=32_000,
+        now=t0 + 60.0,
+    )
+    assert r_turn.effort == "low"
+    assert r_turn.cache_reason == "policy_turn"
+
+    cfg_sess = SimpleNamespace(**{**cfg.__dict__, "auto_routing_cache_policy": "session"})
+    r_sess = resolve_turn_route(
+        cfg_sess,
+        instruction="ok",
+        cache_state=state,
+        current_tokens=32_000,
+        now=t0 + 99_999.0,  # well past TTL
+    )
+    assert r_sess.effort == "high"
+    assert r_sess.kept_effort_for_cache is True
+
+
+def test_slack_agent_end_to_end_cache_hold_freshness_recheck_and_rollover_compact_stays(
+    tmp_path, monkeypatch
+):
+    agent = _make_agent(
+        tmp_path,
+        runtime="claude",
+        auto_routing=True,
+        context_rollover_tokens=60_000,
+    )
+    captured_turns: list[tuple[str, Any]] = []
+    next_input_tokens = 44_000
+
+    async def fake_query(*, prompt: str, options: Any):
+        captured_turns.append((prompt, options))
+        if options.allowed_tools == [] and options.max_turns == 1:
+            # _maybe_rollover summarization call
+            yield multi_app.ResultMessage(
+                subtype="success",
+                duration_ms=10,
+                duration_api_ms=10,
+                is_error=False,
+                num_turns=1,
+                session_id="sess-warm-1",
+                result="引き継ぎ要約: 並行ロックの修正完了",
+                usage={
+                    "input_tokens": 500,
+                    "cache_read_input_tokens": 64_000,
+                    "output_tokens": 180,
+                },
+            )
+            return
+        yield multi_app.SystemMessage(
+            subtype="init", data={"session_id": "sess-warm-1"}
+        )
+        direct_tok = min(2_000, next_input_tokens)
+        cached_tok = max(0, next_input_tokens - direct_tok)
+        yield multi_app.ResultMessage(
+            subtype="success",
+            duration_ms=20,
+            duration_api_ms=20,
+            is_error=False,
+            num_turns=2,
+            session_id="sess-warm-1",
+            result="implemented fix",
+            usage={
+                "input_tokens": direct_tok,
+                "cache_read_input_tokens": cached_tok,
+                "output_tokens": 320,
+            },
+        )
+
+    monkeypatch.setattr(multi_app, "query", fake_query)
+    thread_key = "C200:1700500.001"
+
+    # 1) Hard turn warms 44K tokens on opus
+    hard_prompt = (
+        "请深度重构分布式锁与死锁检测机制，排查 race condition 与安全边界漏洞：\n"
+        "1. 审计 multi_app.py\n2. 审计 worktree_manager.py\n3. 补充压力测试"
+    )
+    asyncio.run(
+        agent._run_turn(hard_prompt, thread_key, agent._turn_generation(thread_key))
+    )
+    assert captured_turns[-1][1].model == "opus"
+    assert thread_key in agent._thread_cache_states
+    assert agent._thread_cache_states[thread_key].model == "opus"
+    assert agent._thread_cache_states[thread_key].context_tokens == 44_000
+
+    # 2) Easy follow-up on warm 44K thread stays on opus instead of cold-writing haiku!
+    next_input_tokens = 45_500
+    asyncio.run(
+        agent._run_turn("收到！", thread_key, agent._turn_generation(thread_key))
+    )
+    assert captured_turns[-1][1].model == "opus"
+    assert agent._last_route is not None
+    assert agent._last_route["difficulty"] == "easy"
+    assert agent._last_route["kept_for_cache"] is True
+    assert agent._last_route["wanted_model"] == "haiku"
+
+    # 3) Freshness recheck (is_freshness_recheck=True, 1 step) ALSO preserves warm opus cache!
+    recheck_token = multi_app._CURRENT_TURN_ROUTING_HINTS.set(
+        {"instruction": "POST_ORIGINAL?", "is_freshness_recheck": True}
+    )
+    try:
+        asyncio.run(
+            agent._run_turn(
+                "recheck draft", thread_key, agent._turn_generation(thread_key)
+            )
+        )
+    finally:
+        multi_app._CURRENT_TURN_ROUTING_HINTS.reset(recheck_token)
+    assert captured_turns[-1][1].model == "opus"
+    assert agent._last_route["kept_for_cache"] is True
+
+    # 4) Context crosses rollover threshold (65K >= 60K) -> _maybe_rollover
+    #    summarizes on the warm `opus` model (compactStays!), then clears cache state!
+    next_input_tokens = 65_000
+    asyncio.run(
+        agent._run_turn(
+            "[difficulty:hard] 再补充一轮并发压力测试审计",
+            thread_key,
+            agent._turn_generation(thread_key),
+        )
+    )
+    assert agent.thread_stats[thread_key]["input_tokens"] == 65_000
+    notices: list[str] = []
+
+    async def fake_say(*, text: str, thread_ts: str | None = None):
+        notices.append(text)
+
+    asyncio.run(agent._maybe_rollover(thread_key, "1700500.001", fake_say))
+    # Summarization turn ran with warm model="opus" even though agent.cfg.claude_model == ""!
+    summary_opts = captured_turns[-1][1]
+    assert summary_opts.max_turns == 1
+    assert summary_opts.model == "opus"
+    # After rollover, cache state is cleared so fresh session can step down freely!
+    assert thread_key not in agent._thread_cache_states
+    assert any("コンテキストが" in msg for msg in notices)
+
+    next_input_tokens = 1_200
+    asyncio.run(
+        agent._run_turn("谢谢！", thread_key, agent._turn_generation(thread_key))
+    )
+    assert captured_turns[-1][1].model == "haiku"
+    assert agent._last_route["kept_for_cache"] is False
+
+
+def test_cache_policy_config_slack_command_and_admin_handler_without_tcp(
+    tmp_path, monkeypatch
+):
+    from aiohttp.test_utils import make_mocked_request
+    import json
+
+    ws = str(tmp_path)
+    monkeypatch.setenv("AUTO_ROUTING_CACHE_POLICY", "session")
+    parsed_env = parse_agent_fields({"name": "dev", "workspace": ws}, {})
+    assert parsed_env["auto_routing_cache_policy"] == "session"
+
+    parsed_entry = parse_agent_fields(
+        {"name": "dev", "workspace": ws, "auto_routing_cache_policy": "turn"},
+        {"auto_routing_cache_policy": "session"},
+    )
+    assert parsed_entry["auto_routing_cache_policy"] == "turn"
+    assert normalize_cache_affinity_policy("自动") == "auto"
+
+    with pytest.raises(RuntimeError, match="auto_routing_cache_policy"):
+        parse_agent_fields(
+            {"name": "dev", "workspace": ws, "auto_routing_cache_policy": "bogus"},
+            {},
+        )
+
+    # Slack !auto policy command
+    assert parse_auto_command("!auto <@UBOTDEV01> policy session") == (
+        "policy",
+        "session",
+    )
+    assert parse_auto_command_mode("!auto policy off") == "policy:off"
+    assert parse_auto_command("!auto policy unknown") == ("invalid", "")
+
+    agent = _make_agent(tmp_path, auto_routing=True)
+    assert agent._default_cache_ttl_seconds("codex") == EXTENDED_CACHE_TTL_SECONDS
+    assert (
+        agent._default_cache_ttl_seconds(
+            "openai", base_url="https://api.deepseek.com/v1"
+        )
+        == EXTENDED_CACHE_TTL_SECONDS
+    )
+    assert agent._default_cache_ttl_seconds("claude") == DEFAULT_CACHE_TTL_SECONDS
+
+    replies: list[str] = []
+
+    async def fake_say(*, text: str, thread_ts: str | None = None):
+        replies.append(text)
+
+    asyncio.run(
+        agent._handle_command(
+            "auto",
+            {
+                "channel": "C1",
+                "ts": "2.1",
+                "user": "UOWNER001",
+                "text": "!auto policy session",
+            },
+            fake_say,
+        )
+    )
+    assert agent.cfg.auto_routing_cache_policy == "session"
+    assert "`session`" in replies[-1]
+
+    # Admin API in-memory dispatch (no TCP socket bind required)
+    gcfg = GlobalConfig(
+        max_agent_rounds=8,
+        github_repo=None,
+        patrol_channel=None,
+        control_auth_required=False,
+    )
+    admin_app = build_admin_app([agent], gcfg)
+    admin_app.freeze()
+
+    async def invoke_admin():
+        payload = json.dumps(
+            {"enabled": True, "cache_policy": "turn"}
+        ).encode("utf-8")
+        req = make_mocked_request(
+            "POST",
+            "/agents/dev/auto_routing",
+            headers={"Content-Type": "application/json"},
+            app=admin_app,
+        )
+        req._read_bytes = payload
+        resp = await admin_app._handle(req)
+        assert resp.status == 200
+        data = json.loads(resp.body.decode("utf-8"))
+        assert data["ok"] is True
+        assert data["auto_routing_cache_policy"] == "turn"
+        assert agent.cfg.auto_routing_cache_policy == "turn"
+        snap = agent.status_snapshot()
+        assert snap["auto_routing_cache_policy"] == "turn"
+
+    asyncio.run(invoke_admin())
+

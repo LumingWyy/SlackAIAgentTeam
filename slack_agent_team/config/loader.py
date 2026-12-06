@@ -28,6 +28,7 @@ from slack_agent_team.config.models import (
 from slack_agent_team.runtime.adaptive_router import (
     merge_auto_routing_tiers,
     normalize_auto_routing_tiers,
+    normalize_cache_affinity_policy,
 )
 from slack_agent_team.runtime.drivers import (
     ALL_EFFORTS,
@@ -814,6 +815,24 @@ def parse_agent_fields(
     else:
         auto_routing = False
 
+    if (
+        "auto_routing_cache_policy" in entry
+        and entry.get("auto_routing_cache_policy") is not None
+    ):
+        raw_cache_policy = entry.get("auto_routing_cache_policy")
+    elif (
+        "auto_routing_cache_policy" in defaults
+        and defaults.get("auto_routing_cache_policy") is not None
+    ):
+        raw_cache_policy = defaults.get("auto_routing_cache_policy")
+    elif os.environ.get("AUTO_ROUTING_CACHE_POLICY", "").strip():
+        raw_cache_policy = os.environ.get("AUTO_ROUTING_CACHE_POLICY")
+    else:
+        raw_cache_policy = "auto"
+    auto_routing_cache_policy = normalize_cache_affinity_policy(
+        raw_cache_policy, agent_name=name
+    )
+
     try:
         default_tiers = normalize_auto_routing_tiers(
             defaults.get("auto_routing_tiers"),
@@ -896,6 +915,7 @@ def parse_agent_fields(
         "reply_language": reply_language,
         "effort": effort,
         "auto_routing": auto_routing,
+        "auto_routing_cache_policy": auto_routing_cache_policy,
         "auto_routing_tiers": auto_routing_tiers,
         "skills": skills,
         "owner": owner_user_id,

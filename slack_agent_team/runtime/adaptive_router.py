@@ -1,16 +1,31 @@
-"""Adaptive task-difficulty analyzer and dynamic model/effort router.
+"""Adaptive task-difficulty analyzer and cache-aware model/effort router.
 
 Evaluates incoming Slack instructions, structured handoffs, patrol issues, and
 post-time freshness rechecks to classify task complexity into four tiers
 (``easy``, ``medium``, ``hard``, ``extreme``), then resolves the optimal
 provider model and reasoning effort per runtime (``claude``, ``codex``,
 ``openai``) when ``auto_routing`` is enabled.
+
+Incorporates prompt-cache-aware hysteresis inspired by ``yetone/magpie``
+(``internal/gateway/rules.go`` & ``affinity.go``):
+- Tracks per-thread warm prompt-cache state (model, effort, context window
+  tokens, vendor TTL ``5m`` / ``1h``, 1-hour ephemeral cache refresh,
+  two-slot ``PriorModelCache`` memory, and turn step/growth statistics).
+- **Upgrade-eager, downgrade-reluctant**: harder turns escalate model and
+  reasoning effort immediately, while easier follow-up turns on a warm cache
+  compare ``stay_cost_usd`` (reading cached history at ~0.1x) against
+  ``move_cost_usd`` (cold-writing history on the smaller model plus potential
+  round-trip rewrite penalty) and stay on the warm model when ``stay <= move``.
+- **Effort cache preservation (``keepsEffort``)**: prevents reasoning-effort
+  oscillation from busting vendor prompt caches while warm, while still
+  allowing immediate upward escalation.
 """
 
 from __future__ import annotations
 
 import copy
 import re
+import time
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -23,6 +38,7 @@ from slack_agent_team.runtime.drivers import (
 )
 
 DifficultyLevel = Literal["easy", "medium", "hard", "extreme"]
+CacheAffinityPolicy = Literal["auto", "session", "turn", "off"]
 
 DIFFICULTY_LEVELS: tuple[DifficultyLevel, ...] = (
     "easy",
@@ -30,6 +46,64 @@ DIFFICULTY_LEVELS: tuple[DifficultyLevel, ...] = (
     "hard",
     "extreme",
 )
+
+CACHE_AFFINITY_POLICIES: tuple[CacheAffinityPolicy, ...] = (
+    "auto",
+    "session",
+    "turn",
+    "off",
+)
+
+# Minimum prompt context size where vendor prompt caching takes effect
+# (Anthropic 1024–4096 tokens, OpenAI 1024 tokens; mirrors magpie cacheWorth).
+CACHE_WORTH_TOKENS: int = 1024
+DEFAULT_CACHE_TTL_SECONDS: float = 300.0  # 5 minutes (Anthropic / standard API)
+EXTENDED_CACHE_TTL_SECONDS: float = 3600.0  # 1 hour (Codex / DeepSeek / 1h TTL)
+
+_CACHE_POLICY_ALIASES: dict[str, CacheAffinityPolicy] = {
+    "auto": "auto",
+    "smart": "auto",
+    "cost": "auto",
+    "cache": "auto",
+    "自动": "auto",
+    "自動": "auto",
+    "session": "session",
+    "sticky": "session",
+    "strict": "session",
+    "会话": "session",
+    "セッション": "session",
+    "turn": "turn",
+    "within_turn": "turn",
+    "within-turn": "turn",
+    "轮次": "turn",
+    "ターン": "turn",
+    "off": "off",
+    "never": "off",
+    "none": "off",
+    "false": "off",
+    "0": "off",
+    "关": "off",
+    "关闭": "off",
+    "無効": "off",
+    "オフ": "off",
+}
+
+_EFFORT_ORDER: dict[str, int] = {
+    "none": 0,
+    "minimal": 1,
+    "low": 2,
+    "medium": 3,
+    "high": 4,
+    "xhigh": 5,
+    "max": 6,
+}
+
+_TIER_ORDER: dict[DifficultyLevel, int] = {
+    "easy": 0,
+    "medium": 1,
+    "hard": 2,
+    "extreme": 3,
+}
 
 _TIER_ALIASES: dict[str, DifficultyLevel] = {
     "easy": "easy",
@@ -141,7 +215,7 @@ _HARD_ARCH_RE = re.compile(
     r"\b(?:architect|architecture|redesign|refactor|refactoring|modularize"
     r"|decouple|migration|distributed|consensus|raft|kernel|protocol"
     r"|multi-agent|orchestration|state\s+machine|end-to-end)\b"
-    r"|架构|重构|重新设计|模块化|解耦|迁移|分布式|状态机|多智能体|全链路|底层引擎|深度优化"
+    r"|架构|重构|重新设计|模块化|解耦|迁移|分布式|状态机|多智能体|多节点|全链路|底层引擎|深度优化"
     r"|アーキテクチャ|リファクタリング|再設計|モジュール化|分散|状態機械|抜本的",
     re.IGNORECASE,
 )
@@ -171,6 +245,268 @@ _HARD_PERF_RE = re.compile(
     r"|パフォーマンス最適化|ボトルネック|レイテンシ|スループット|計算量",
     re.IGNORECASE,
 )
+
+
+@dataclass(frozen=True)
+class ModelCachePricing:
+    """Per-1M-token vendor prompt-cache pricing profile (USD)."""
+
+    input_per_m: float
+    output_per_m: float
+    cache_read_per_m: float
+    cache_write_per_m: float
+    cache_write_1h_per_m: float
+
+
+@dataclass(frozen=True)
+class SwitchCostEstimate:
+    """Estimated USD cost of staying on the warm model vs switching models."""
+
+    from_model: str
+    to_model: str
+    stay_cost_usd: float
+    move_cost_usd: float
+    expected_steps: float
+    context_tokens: int
+    cached_on_target_tokens: int = 0
+    return_rewrite_usd: float = 0.0
+
+    @property
+    def should_stay(self) -> bool:
+        return self.stay_cost_usd <= self.move_cost_usd
+
+
+@dataclass(frozen=True)
+class PriorModelCache:
+    """Secondary warm-cache slot (mirrors magpie ``answeredBy.before``)."""
+
+    model: str
+    effort: str
+    context_tokens: int
+    answered_at: float
+    ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS
+    hour_cache_tokens: int = 0
+    hour_cache_at: float = 0.0
+
+    def is_hour_warm(self, now: float) -> bool:
+        return (
+            self.hour_cache_tokens >= CACHE_WORTH_TOKENS
+            and (now - self.hour_cache_at) <= EXTENDED_CACHE_TTL_SECONDS
+        )
+
+    def warm_tokens(
+        self,
+        target_model: str,
+        target_effort: str,
+        runtime: str,
+        size: float,
+        now: float,
+    ) -> float:
+        """Tokens ``target_model`` still holds warm from an earlier turn."""
+        if (
+            not self.model
+            or self.context_tokens < CACHE_WORTH_TOKENS
+            or self.model.lower() != (target_model or "").lower()
+        ):
+            return 0.0
+        # On OpenAI/Codex, top-level reasoning effort is part of the cache key.
+        if (
+            runtime in {"openai", "codex"}
+            and self.effort
+            and target_effort
+            and self.effort != target_effort
+        ):
+            return 0.0
+        ttl = self.ttl_seconds if self.ttl_seconds > 0 else DEFAULT_CACHE_TTL_SECONDS
+        if (now - self.answered_at) > ttl and not self.is_hour_warm(now):
+            return 0.0
+        return float(min(float(self.context_tokens), size))
+
+
+@dataclass
+class ThreadCacheState:
+    """Per-thread prompt-cache warmth, 2-slot model history, and turn shape."""
+
+    runtime: str = "claude"
+    model: str = ""
+    effort: str = ""
+    context_tokens: int = 0
+    answered_at: float = 0.0
+    ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS
+    hour_cache_tokens: int = 0
+    hour_cache_at: float = 0.0
+    turns_observed: int = 0
+    expected_steps: float = 1.5
+    avg_step_growth_tokens: float = 1200.0
+    avg_output_tokens: float = 350.0
+    prior: PriorModelCache | None = None
+
+    def is_hour_cache_warm(self, now: float) -> bool:
+        return (
+            self.hour_cache_tokens >= CACHE_WORTH_TOKENS
+            and (now - self.hour_cache_at) <= EXTENDED_CACHE_TTL_SECONDS
+        )
+
+    def effective_ttl_seconds(self, now: float) -> float:
+        base_ttl = (
+            self.ttl_seconds
+            if self.ttl_seconds > 0
+            else DEFAULT_CACHE_TTL_SECONDS
+        )
+        if self.is_hour_cache_warm(now):
+            return max(base_ttl, EXTENDED_CACHE_TTL_SECONDS)
+        return base_ttl
+
+    def is_compacted(self, current_tokens: int) -> bool:
+        """True when context shrank below half its cached size (magpie ``cacheWarm``)."""
+        return (
+            current_tokens > 0
+            and self.context_tokens > 0
+            and current_tokens < (self.context_tokens // 2)
+        )
+
+    def is_warm(
+        self,
+        now: float,
+        *,
+        current_tokens: int = 0,
+        min_tokens: int = CACHE_WORTH_TOKENS,
+    ) -> bool:
+        if not self.model or self.answered_at <= 0:
+            return False
+        if self.context_tokens < min_tokens:
+            return False
+        if self.is_compacted(current_tokens):
+            return False
+        ttl = (
+            self.ttl_seconds
+            if self.ttl_seconds > 0
+            else DEFAULT_CACHE_TTL_SECONDS
+        )
+        if (now - self.answered_at) > ttl and not self.is_hour_cache_warm(now):
+            return False
+        return True
+
+    def record_answer(
+        self,
+        *,
+        runtime: str,
+        model: str,
+        effort: str,
+        context_tokens: int,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
+        num_steps: int = 1,
+        ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
+        now: float | None = None,
+    ) -> None:
+        """Update cache state from a completed provider turn (magpie ``ruleAnswered``)."""
+        ts = time.time() if now is None else float(now)
+        clean_model = str(model or "").strip()
+        clean_effort = str(effort or "").strip().lower()
+        tokens = max(0, int(context_tokens or 0))
+        if tokens <= 0:
+            return
+
+        # 1. Maintain 2-slot prior model cache when switching model or effort
+        same_slot = (
+            self.model.lower() == clean_model.lower()
+            and self.effort == clean_effort
+        )
+        if not same_slot and self.model and self.answered_at > 0:
+            self.prior = PriorModelCache(
+                model=self.model,
+                effort=self.effort,
+                context_tokens=self.context_tokens,
+                answered_at=self.answered_at,
+                ttl_seconds=self.ttl_seconds,
+                hour_cache_tokens=self.hour_cache_tokens,
+                hour_cache_at=self.hour_cache_at,
+            )
+
+        # 2. Update 1-hour ephemeral cache window (magpie hourCache.after)
+        if cache_write_1h_tokens > 0:
+            self.hour_cache_tokens = max(0, int(cache_read_tokens)) + int(
+                cache_write_1h_tokens
+            )
+            self.hour_cache_at = ts
+        elif (
+            self.is_hour_cache_warm(ts)
+            and cache_read_tokens >= self.hour_cache_tokens
+        ):
+            self.hour_cache_at = ts
+        elif (
+            self.hour_cache_tokens > 0
+            and 0 < cache_read_tokens < self.hour_cache_tokens
+        ):
+            self.hour_cache_tokens = 0
+            self.hour_cache_at = 0.0
+
+        # 3. Update turn-shape EMA (expected steps, per-step growth, output)
+        steps = max(1, int(num_steps or 1))
+        prev_tokens = self.context_tokens if self.turns_observed > 0 else 0
+        delta_growth = (
+            max(256.0, float(tokens - prev_tokens) / steps)
+            if tokens > prev_tokens and prev_tokens > 0
+            else max(256.0, min(2500.0, float(tokens) / max(2, steps + 1)))
+        )
+        step_out = (
+            max(64.0, float(output_tokens) / steps)
+            if output_tokens > 0
+            else self.avg_output_tokens
+        )
+        if self.turns_observed == 0:
+            self.expected_steps = float(steps)
+            self.avg_step_growth_tokens = delta_growth
+            if output_tokens > 0:
+                self.avg_output_tokens = step_out
+        else:
+            alpha = 0.4
+            self.expected_steps = (
+                (1.0 - alpha) * self.expected_steps + alpha * float(steps)
+            )
+            self.avg_step_growth_tokens = (
+                (1.0 - alpha) * self.avg_step_growth_tokens
+                + alpha * delta_growth
+            )
+            if output_tokens > 0:
+                self.avg_output_tokens = (
+                    (1.0 - alpha) * self.avg_output_tokens + alpha * step_out
+                )
+
+        self.runtime = str(runtime or "claude").lower()
+        if clean_model:
+            self.model = clean_model
+        self.effort = clean_effort
+        self.context_tokens = tokens
+        self.answered_at = ts
+        self.ttl_seconds = (
+            float(ttl_seconds)
+            if ttl_seconds > 0
+            else DEFAULT_CACHE_TTL_SECONDS
+        )
+        self.turns_observed += 1
+
+    def to_dict(self, *, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        ttl = self.effective_ttl_seconds(ts)
+        age = max(0.0, ts - self.answered_at) if self.answered_at > 0 else None
+        remaining = (
+            max(0.0, ttl - age) if age is not None and self.model else 0.0
+        )
+        return {
+            "runtime": self.runtime,
+            "model": self.model,
+            "effort": self.effort,
+            "context_tokens": self.context_tokens,
+            "warm": self.is_warm(ts),
+            "ttl_seconds": round(ttl, 1),
+            "remaining_ttl_seconds": round(remaining, 1),
+            "expected_steps": round(self.expected_steps, 2),
+            "turns_observed": self.turns_observed,
+            "prior_model": self.prior.model if self.prior else "",
+        }
 
 
 @dataclass(frozen=True)
@@ -207,6 +543,15 @@ class ResolvedTurnRoute:
     signals: tuple[str, ...] = ()
     base_model: str = ""
     base_effort: str = ""
+    cache_policy: CacheAffinityPolicy = "auto"
+    wanted_model: str = ""
+    wanted_effort: str = ""
+    kept_for_cache: bool = False
+    kept_effort_for_cache: bool = False
+    cache_warm: bool = False
+    cache_reason: str = ""
+    stay_cost_usd: float | None = None
+    move_cost_usd: float | None = None
 
     @property
     def changed(self) -> bool:
@@ -226,10 +571,228 @@ class ResolvedTurnRoute:
             "base_effort": self.base_effort,
             "changed": self.changed,
             "signals": list(self.signals),
+            "cache_policy": self.cache_policy,
+            "cache_warm": self.cache_warm,
+            "kept_for_cache": self.kept_for_cache,
+            "kept_effort_for_cache": self.kept_effort_for_cache,
         }
+        if self.wanted_model:
+            payload["wanted_model"] = self.wanted_model
+        if self.wanted_effort:
+            payload["wanted_effort"] = self.wanted_effort
+        if self.cache_reason:
+            payload["cache_reason"] = self.cache_reason
+        if self.stay_cost_usd is not None:
+            payload["stay_cost_usd"] = round(self.stay_cost_usd, 6)
+        if self.move_cost_usd is not None:
+            payload["move_cost_usd"] = round(self.move_cost_usd, 6)
         if at is not None:
             payload["at"] = at
         return payload
+
+
+def normalize_cache_affinity_policy(
+    raw: Any,
+    *,
+    agent_name: str = "",
+) -> CacheAffinityPolicy:
+    """Validate & canonicalize ``auto_routing_cache_policy`` (default ``auto``)."""
+    if raw is None or raw == "":
+        return "auto"
+    if isinstance(raw, bool):
+        return "auto" if raw else "off"
+    key = str(raw).strip().lower()
+    mapped = _CACHE_POLICY_ALIASES.get(key)
+    if mapped is not None:
+        return mapped
+    prefix = f"agent {agent_name}: " if agent_name else ""
+    raise RuntimeError(
+        f"{prefix}auto_routing_cache_policy must be one of "
+        f"{list(CACHE_AFFINITY_POLICIES)} (got: {raw!r})"
+    )
+
+
+def lookup_model_cache_pricing(
+    runtime: str,
+    model: str,
+) -> ModelCachePricing:
+    """Resolve per-1M-token cache read/write/output pricing for ``model``."""
+    rt = str(runtime or "claude").strip().lower()
+    name = str(model or "").strip().lower()
+    if rt == "claude" or "claude" in name or name in {"haiku", "sonnet", "opus"}:
+        if "opus" in name:
+            return ModelCachePricing(
+                input_per_m=5.0,
+                output_per_m=25.0,
+                cache_read_per_m=0.50,
+                cache_write_per_m=6.25,
+                cache_write_1h_per_m=10.0,
+            )
+        if "haiku" in name:
+            return ModelCachePricing(
+                input_per_m=0.80,
+                output_per_m=4.0,
+                cache_read_per_m=0.08,
+                cache_write_per_m=1.00,
+                cache_write_1h_per_m=1.60,
+            )
+        # Sonnet / default Claude model
+        return ModelCachePricing(
+            input_per_m=3.0,
+            output_per_m=15.0,
+            cache_read_per_m=0.30,
+            cache_write_per_m=3.75,
+            cache_write_1h_per_m=6.0,
+        )
+
+    if any(tok in name for tok in ("-pro", "o3-pro", "opus", "ultra")):
+        return ModelCachePricing(
+            input_per_m=15.0,
+            output_per_m=60.0,
+            cache_read_per_m=3.75,
+            cache_write_per_m=15.0,
+            cache_write_1h_per_m=15.0,
+        )
+    if any(
+        tok in name
+        for tok in ("mini", "nano", "flash", "lite", "small", "haiku")
+    ):
+        return ModelCachePricing(
+            input_per_m=0.25,
+            output_per_m=2.0,
+            cache_read_per_m=0.025,
+            cache_write_per_m=0.25,
+            cache_write_1h_per_m=0.25,
+        )
+    # Standard GPT-5.x / Codex flagship
+    return ModelCachePricing(
+        input_per_m=2.50,
+        output_per_m=10.0,
+        cache_read_per_m=0.25,
+        cache_write_per_m=2.50,
+        cache_write_1h_per_m=2.50,
+    )
+
+
+def estimate_switch_cost(
+    state: ThreadCacheState,
+    *,
+    target_model: str,
+    target_effort: str = "",
+    runtime: str = "claude",
+    current_tokens: int = 0,
+    expected_steps: float | None = None,
+    now: float | None = None,
+    include_return_penalty: bool = True,
+) -> SwitchCostEstimate:
+    """Compute break-even USD cost of staying on ``state.model`` vs moving.
+
+    Implements ``yetone/magpie``'s ``stayCost`` / ``moveCost`` equation:
+    - ``Stay`` reads ``size`` cached tokens at ``h.cache_read_per_m`` (0.1x on
+      Claude/OpenAI) plus incremental step growth and output across ``k`` steps.
+    - ``Move`` credits any warm secondary cache in ``state.prior`` on
+      ``target_model``, cold-writes the uncached prefix on ``target_model``,
+      runs ``k - 1`` cached follow-up steps on ``target_model``, and adds
+      ``back`` (the future cold-rewrite cost if a harder turn returns after a
+      short 5m cache goes cold, or growth-only rewrite if 1h-warm).
+    """
+    ts = time.time() if now is None else float(now)
+    size = float(max(int(current_tokens or 0), int(state.context_tokens or 0)))
+    k = max(
+        1.0,
+        float(
+            state.expected_steps if expected_steps is None else expected_steps
+        ),
+    )
+    grow = max(256.0, float(state.avg_step_growth_tokens or 1200.0))
+    out = max(64.0, float(state.avg_output_tokens or 350.0))
+
+    h = lookup_model_cache_pricing(runtime, state.model)
+    n = lookup_model_cache_pricing(runtime, target_model)
+
+    hour_warm = state.is_hour_cache_warm(ts)
+    h_tail = h.cache_write_1h_per_m if hour_warm else h.cache_write_per_m
+    n_tail = n.cache_write_per_m
+
+    stay_raw = k * (
+        size * h.cache_read_per_m + grow * h_tail + out * h.output_per_m
+    )
+
+    cached_on_target = (
+        state.prior.warm_tokens(target_model, target_effort, runtime, size, ts)
+        if state.prior is not None
+        else 0.0
+    )
+    first_move = (
+        cached_on_target * n.cache_read_per_m
+        + max(0.0, size - cached_on_target) * n_tail
+    )
+
+    if not include_return_penalty:
+        back_raw = 0.0
+    elif state.effective_ttl_seconds(ts) >= EXTENDED_CACHE_TTL_SECONDS:
+        # 1h cache remains warm across a brief detour; only new growth is written on return
+        back_raw = k * grow * max(0.0, h_tail - h.cache_read_per_m)
+    else:
+        # 5m cache will likely expire before a later hard turn escalates back
+        back_raw = (size + k * grow) * max(0.0, h_tail - h.cache_read_per_m)
+
+    move_raw = (
+        first_move
+        + max(0.0, k - 1.0) * size * n.cache_read_per_m
+        + k * (grow * n_tail + out * n.output_per_m)
+        + max(0.0, back_raw)
+    )
+    return SwitchCostEstimate(
+        from_model=state.model,
+        to_model=target_model,
+        stay_cost_usd=stay_raw / 1_000_000.0,
+        move_cost_usd=move_raw / 1_000_000.0,
+        expected_steps=k,
+        context_tokens=int(size),
+        cached_on_target_tokens=int(cached_on_target),
+        return_rewrite_usd=max(0.0, back_raw) / 1_000_000.0,
+    )
+
+
+def _intrinsic_model_rank(model: str) -> int:
+    name = str(model or "").strip().lower()
+    if not name:
+        return 1
+    if any(tok in name for tok in ("opus", "-pro", "o3-pro", "ultra", "max")):
+        return 2
+    if any(
+        tok in name
+        for tok in ("haiku", "mini", "nano", "flash", "lite", "small")
+    ):
+        return 0
+    return 1
+
+
+def _model_ladder_rank(
+    model: str,
+    *,
+    runtime: str,
+    tiers: dict[str, Any] | None,
+) -> int:
+    """Rank ``model`` along the configured/intrinsic capability ladder."""
+    clean = str(model or "").strip().lower()
+    if not clean:
+        return 1
+    tier_ranks: list[int] = []
+    for tier_level, idx in _TIER_ORDER.items():
+        spec = _lookup_tier_override(tiers, runtime, tier_level)
+        configured = str(spec.get("model") or "").strip().lower()
+        if configured and configured == clean:
+            tier_ranks.append(idx)
+    if tier_ranks:
+        return max(tier_ranks)
+    # Map intrinsic 0/1/2 onto 0/1/2 ladder comparable with easy/medium/hard
+    return _intrinsic_model_rank(clean)
+
+
+def _effort_rank(effort: str) -> int:
+    return _EFFORT_ORDER.get(str(effort or "").strip().lower(), -1)
 
 
 def extract_task_instruction(prompt: str) -> str:
@@ -636,8 +1199,12 @@ def resolve_turn_route(
     is_freshness_recheck: bool = False,
     has_structured_handoff: bool = False,
     has_handoff: bool | None = None,
+    cache_state: ThreadCacheState | None = None,
+    current_tokens: int = 0,
+    expected_steps: float | None = None,
+    now: float | None = None,
 ) -> ResolvedTurnRoute:
-    """Resolve effective ``(model, effort)`` for one turn of ``config``."""
+    """Resolve effective ``(model, effort)`` for one turn with cache hysteresis."""
     if batch_size is not None:
         batched_count = batch_size
     if has_handoff is not None:
@@ -646,6 +1213,9 @@ def resolve_turn_route(
     base_model = _configured_base_model(config, runtime)
     base_effort = _reconcile_runtime_effort(
         runtime, str(getattr(config, "effort", "") or "")
+    )
+    cache_policy = normalize_cache_affinity_policy(
+        getattr(config, "auto_routing_cache_policy", "auto")
     )
     auto_enabled = bool(getattr(config, "auto_routing", False))
 
@@ -660,6 +1230,7 @@ def resolve_turn_route(
             signals=(),
             base_model=base_model,
             base_effort=base_effort,
+            cache_policy=cache_policy,
         )
 
     effective_instruction = (
@@ -678,34 +1249,159 @@ def resolve_turn_route(
     tiers = getattr(config, "auto_routing_tiers", None)
     override = _lookup_tier_override(tiers, runtime, level)
 
-    # 1. Resolve effort
+    # 1. Resolve wanted effort from difficulty tier
     raw_effort = (
         override["effort"]
         if "effort" in override
         else DEFAULT_TIER_EFFORTS[level]
     )
-    resolved_effort = _reconcile_runtime_effort(runtime, raw_effort)
+    wanted_effort = _reconcile_runtime_effort(runtime, raw_effort)
 
-    # 2. Resolve model
+    # 2. Resolve wanted model from difficulty tier
     if "model" in override:
         override_model = str(override["model"] or "").strip()
         if override_model.lower() in {"inherit", "default"}:
-            resolved_model = base_model
+            wanted_model = base_model
         else:
-            resolved_model = override_model
+            wanted_model = override_model
     elif runtime == "claude":
         if level == "medium" and base_model and base_model.lower() not in {
             "haiku",
             "opus",
         }:
-            resolved_model = base_model
+            wanted_model = base_model
         else:
-            resolved_model = DEFAULT_CLAUDE_TIER_MODELS[level]
+            wanted_model = DEFAULT_CLAUDE_TIER_MODELS[level]
     else:
         # Codex and OpenAI/CLI-Proxy keep their configured/default model unless
         # auto_routing_tiers specifies per-tier model IDs, avoiding 404s on
         # custom endpoints while still scaling reasoning effort dynamically.
-        resolved_model = base_model
+        wanted_model = base_model
+
+    resolved_model = wanted_model
+    resolved_effort = wanted_effort
+    signals = list(assessment.signals)
+    kept_for_cache = False
+    kept_effort_for_cache = False
+    cache_warm = False
+    cache_reason = ""
+    stay_cost_usd: float | None = None
+    move_cost_usd: float | None = None
+
+    # 3. Apply Magpie-inspired Prompt-Cache Hysteresis (keepsMember + keepsEffort)
+    ts = time.time() if now is None else float(now)
+    if (
+        cache_state is not None
+        and cache_state.runtime == runtime
+        and cache_state.model
+        and not is_patrol
+    ):
+        cache_warm = cache_state.is_warm(ts, current_tokens=current_tokens)
+        if assessment.explicit_override:
+            cache_reason = "explicit_override"
+        elif cache_policy in {"off", "turn"}:
+            cache_reason = f"policy_{cache_policy}"
+        else:
+            held_rank = _model_ladder_rank(
+                cache_state.model, runtime=runtime, tiers=tiers
+            )
+            wanted_rank = _model_ladder_rank(
+                wanted_model, runtime=runtime, tiers=tiers
+            )
+            # 3a. Model switching decision (keepsMember)
+            if (
+                wanted_model
+                and wanted_model.lower() != cache_state.model.lower()
+            ):
+                if wanted_rank > held_rank:
+                    # Upgrade-eager: immediately escalate to stronger model
+                    cache_reason = "upgrade"
+                    if cache_warm:
+                        est = estimate_switch_cost(
+                            cache_state,
+                            target_model=wanted_model,
+                            target_effort=wanted_effort,
+                            runtime=runtime,
+                            current_tokens=current_tokens,
+                            expected_steps=(
+                                1.0
+                                if is_freshness_recheck
+                                else expected_steps
+                            ),
+                            now=ts,
+                            include_return_penalty=False,
+                        )
+                        stay_cost_usd = est.stay_cost_usd
+                        move_cost_usd = est.move_cost_usd
+                elif wanted_rank < held_rank:
+                    if cache_policy == "session":
+                        resolved_model = cache_state.model
+                        kept_for_cache = True
+                        cache_reason = "session"
+                        signals.append("cache_kept_session")
+                    elif cache_warm:
+                        est = estimate_switch_cost(
+                            cache_state,
+                            target_model=wanted_model,
+                            target_effort=wanted_effort,
+                            runtime=runtime,
+                            current_tokens=current_tokens,
+                            expected_steps=(
+                                1.0
+                                if is_freshness_recheck
+                                else expected_steps
+                            ),
+                            now=ts,
+                            include_return_penalty=True,
+                        )
+                        stay_cost_usd = est.stay_cost_usd
+                        move_cost_usd = est.move_cost_usd
+                        if est.should_stay:
+                            resolved_model = cache_state.model
+                            kept_for_cache = True
+                            cache_reason = "cache_cost"
+                            signals.append("cache_kept_model")
+                        else:
+                            cache_reason = "amortized_move"
+                            signals.append("cache_amortized_stepdown")
+                    elif cache_state.is_compacted(current_tokens):
+                        cache_reason = "compacted"
+                    elif cache_state.context_tokens < CACHE_WORTH_TOKENS:
+                        cache_reason = "short_context"
+                    else:
+                        cache_reason = "cold_ttl"
+            else:
+                cache_reason = "same_model" if cache_warm else "cold_ttl"
+
+            # 3b. Effort switching decision (keepsEffort):
+            # When staying on the same model while warm (or under session policy),
+            # never lower effort if doing so risks invalidating reasoning-keyed
+            # prompt caches; upward effort escalations always take effect at once.
+            same_final_model = (
+                bool(resolved_model)
+                and resolved_model.lower() == cache_state.model.lower()
+            )
+            if (
+                same_final_model
+                and cache_state.effort
+                and resolved_effort
+                and _effort_rank(resolved_effort)
+                < _effort_rank(cache_state.effort)
+                and (cache_policy == "session" or cache_warm)
+            ):
+                reconciled_held_effort = _reconcile_runtime_effort(
+                    runtime, cache_state.effort
+                )
+                if reconciled_held_effort:
+                    resolved_effort = reconciled_held_effort
+                    kept_effort_for_cache = True
+                    if not cache_reason or cache_reason == "same_model":
+                        cache_reason = (
+                            "session"
+                            if cache_policy == "session"
+                            else "cache_effort"
+                        )
+                    signals.append("cache_kept_effort")
 
     return ResolvedTurnRoute(
         auto_routing=True,
@@ -714,9 +1410,22 @@ def resolve_turn_route(
         score=assessment.score,
         model=resolved_model,
         effort=resolved_effort,
-        signals=assessment.signals,
+        signals=tuple(signals),
         base_model=base_model,
         base_effort=base_effort,
+        cache_policy=cache_policy,
+        wanted_model=(
+            wanted_model if wanted_model != resolved_model else ""
+        ),
+        wanted_effort=(
+            wanted_effort if wanted_effort != resolved_effort else ""
+        ),
+        kept_for_cache=kept_for_cache,
+        kept_effort_for_cache=kept_effort_for_cache,
+        cache_warm=cache_warm,
+        cache_reason=cache_reason,
+        stay_cost_usd=stay_cost_usd,
+        move_cost_usd=move_cost_usd,
     )
 
 
@@ -744,19 +1453,54 @@ def apply_route_to_config(config: Any, route: ResolvedTurnRoute) -> Any:
     )
 
 
-def parse_auto_command_mode(text: str) -> str:
-    """Parse ``!auto`` Slack command arguments into ``status|on|off|toggle|invalid``."""
-    # Remove all Slack <@U...> mentions first so both `!auto <@U1> on` and `<@U1> !auto on` work
+def parse_auto_command(text: str) -> tuple[str, str]:
+    """Parse ``!auto`` Slack command into ``(mode, policy_arg)``.
+
+    Returns:
+    - ``("status" | "on" | "off" | "toggle", "")``
+    - ``("policy", "<auto|session|turn|off>")``
+    - ``("invalid", "")``
+    """
     cleaned = re.sub(r"<@[UW][A-Z0-9]+>", " ", text or "").strip()
     if cleaned.lower().startswith("!auto"):
         cleaned = cleaned[len("!auto") :].strip()
-    cleaned = cleaned.lower()
-    if not cleaned or cleaned in {"status", "state", "状态", "状態"}:
-        return "status"
-    if cleaned in {"on", "true", "1", "enable", "enabled", "开", "开启", "有効"}:
-        return "on"
-    if cleaned in {"off", "false", "0", "disable", "disabled", "关", "关闭", "無効"}:
-        return "off"
-    if cleaned in {"toggle", "switch", "切换", "切替"}:
-        return "toggle"
-    return "invalid"
+    lowered = cleaned.lower()
+    if not lowered or lowered in {"status", "state", "状态", "状態"}:
+        return "status", ""
+    if lowered in {"on", "true", "1", "enable", "enabled", "开", "开启", "有効"}:
+        return "on", ""
+    if lowered in {
+        "off",
+        "false",
+        "0",
+        "disable",
+        "disabled",
+        "关",
+        "关闭",
+        "無効",
+    }:
+        return "off", ""
+    if lowered in {"toggle", "switch", "切换", "切替"}:
+        return "toggle", ""
+    tokens = lowered.split()
+    if len(tokens) == 2 and tokens[0] in {
+        "policy",
+        "cache",
+        "stays",
+        "策略",
+        "缓存",
+    }:
+        try:
+            policy = normalize_cache_affinity_policy(tokens[1])
+            return "policy", policy
+        except RuntimeError:
+            return "invalid", ""
+    return "invalid", ""
+
+
+def parse_auto_command_mode(text: str) -> str:
+    """Parse ``!auto`` Slack command arguments into ``status|on|off|toggle|policy:<p>|invalid``."""
+    mode, arg = parse_auto_command(text)
+    if mode == "policy":
+        return f"policy:{arg}"
+    return mode

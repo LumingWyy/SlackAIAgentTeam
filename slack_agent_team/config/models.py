@@ -54,6 +54,7 @@ class AgentConfig:
     worktree_base_ref: str = ""
     worktree_max_per_repo: int = 0
     auto_routing: bool = False
+    auto_routing_cache_policy: str = "auto"
     auto_routing_tiers: dict[str, dict[str, dict[str, str]]] = field(
         default_factory=dict
     )
@@ -111,6 +112,7 @@ class ExecutionConfig:
     worktree_base_ref: str
     worktree_max_per_repo: int
     auto_routing: bool = False
+    auto_routing_cache_policy: str = "auto"
     auto_routing_tiers: dict[str, dict[str, dict[str, str]]] = field(
         default_factory=dict,
         hash=False,
@@ -158,6 +160,9 @@ class ExecutionConfig:
             worktree_base_ref=config.worktree_base_ref,
             worktree_max_per_repo=config.worktree_max_per_repo,
             auto_routing=bool(config.auto_routing),
+            auto_routing_cache_policy=str(
+                getattr(config, "auto_routing_cache_policy", "auto") or "auto"
+            ),
             auto_routing_tiers=copy.deepcopy(config.auto_routing_tiers),
         )
 

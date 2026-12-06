@@ -87,15 +87,18 @@ agents:
 支持根据每轮任务的实际复杂度（`easy` / `medium` / `hard` / `extreme`）**单轮动态切换模型与推理强度（effort）**，同时完整保留当前线程的会话连续性（`resume` / `previous_response_id` 不会丢失）：
 
 - **多信号难度评估**：综合分析中/日/英指令语义（简单确认/小改 vs 并发死锁/安全审计/架构重构）、代码块与报错堆栈、涉及文件与步骤清单数量、结构化 `HANDOFF`、附件与长线程上下文；新鲜度复检自动降级为 `easy`，巡检自动按 `hard+` 处理。也可在消息中用显式标签强制指定：`[difficulty:hard]`、`[难度:极高]`、`[tier:easy]`。
+- **Prompt 缓存感知迟滞保护（参考 [`yetone/magpie`](https://github.com/yetone/magpie)，`auto_routing_cache_policy`）**：
+  - **升档立即响应、降档算账保缓存（`keepsMember`）**：追问变难时立即升档到强模型/高 effort；追问变简单且当前线程缓存仍温热（`>= 1,024` tokens，Claude/标准 API 5 分钟 TTL，Codex/DeepSeek 及 1h ephemeral 缓存 1 小时 TTL）时，自动精算 `Stay`（0.1x 读缓存）与 `Move`（目标小模型全量冷写预填充 + 后续重回强模型的重写惩罚 + 双槽位 `PriorModelCache` 历史缓存抵扣），若留守更省钱则继续使用当前温热模型，仅在长步数工具循环足以摊薄冷写或缓存已冷/已压缩时才降档。
+  - **推理强度单调保活（`keepsEffort`）与同模型摘要（`compactStays`）**：温热期内不因简单追问主动下调 `effort`，避免触发厂商缓存键失效；超过 `context_rollover_tokens` 触发会话摘要时自动沿用当前温热模型以 0.1x 读取长上下文，摘要轮转后自动重置缓存状态。可选策略：`auto`（默认成本收支平衡）、`session`（同会话只升不降）、`turn`（每轮重选）、`off`（关闭保护）。
 - **内置与自定义档位（`auto_routing_tiers`）**：
   - `claude` 默认：`easy → haiku/low`、`medium → sonnet/medium`、`hard → opus/high`、`extreme → opus/xhigh`
   - `codex` / `openai` 默认：保留配置模型（或自定义各档模型），按难度自动切换 `low` / `medium` / `high` / `xhigh`
   - 可在 `defaults.auto_routing_tiers` 或单 agent 的 `auto_routing_tiers` 中按 runtime 自定义每档 `{model, effort}`。
 - **四端联动开关（默认关闭 `false`）**：
-  1. **配置文件**：`agents.yaml` 的 `defaults.auto_routing: true/false`、单 agent `auto_routing: true/false` 或环境变量 `AUTO_ROUTING=1`
-  2. **WebUI 控制台**：监控页顶部「全员按难度自动切模型」一键总开关、每张智能体卡片的独立开关 + 最近路由判定徽章，以及「构成」页开关（自动持久化写回 `agents.yaml`）
-  3. **Slack 运维命令**：`!auto <@agent> [status|on|off|toggle]`（修改限 owner/项目管理员）
-  4. **管理 HTTP API**：`POST /agents/{name}/auto_routing` 与全局批量 `POST /auto_routing`
+  1. **配置文件**：`agents.yaml` 的 `defaults.auto_routing`、`auto_routing_cache_policy` 或环境变量 `AUTO_ROUTING=1` / `AUTO_ROUTING_CACHE_POLICY=auto`
+  2. **WebUI 控制台**：监控页顶部一键总开关、智能体卡片独立开关 + 路由判定与 `🔒保缓存` 成本对比徽章，以及「构成」页开关（自动持久化写回 `agents.yaml`）
+  3. **Slack 运维命令**：`!auto <@agent> [status|on|off|toggle|policy <auto|session|turn|off>]`（修改限 owner/项目管理员）
+  4. **管理 HTTP API**：`POST /agents/{name}/auto_routing` 与全局批量 `POST /auto_routing`（支持 `cache_policy` 参数）
 
 ### 本机 CLI Proxy（Grok / Antigravity 等）
 
@@ -415,7 +418,7 @@ DM 中人类可无 `@` 对话（peer 不会在 DM 中交接）。
 | `!reset <@agent>` | 完全重置该线程的会话、统计与摘要 |
 | `!roles <@agent>` | 当前频道 agent roster + 职责摘要（`card`，空则 persona 首行） |
 | `!reminders <@agent>` | 查看当前线程待触发的自提醒 |
-| `!auto <@agent> [status\|on\|off\|toggle]` | 查看或切换按任务难度自动切换模型与推理强度开关（修改仅限 owner / 项目管理员） |
+| `!auto <@agent> [status\|on\|off\|toggle\|policy <auto\|session\|turn\|off>]` | 查看或切换按任务难度自动切换开关与 Prompt 缓存保护策略（修改仅限 owner / 项目管理员） |
 
 示例：`!status <@U_DEV>`。主要给人与 `dx` 用。
 
