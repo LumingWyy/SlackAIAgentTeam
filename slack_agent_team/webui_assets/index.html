@@ -263,6 +263,9 @@ a:hover{text-decoration-color:var(--accent)}
   border:1px solid var(--line-2);background:var(--surface);color:var(--muted);cursor:pointer}
 .acl-agbtn.on{background:var(--accent-wash);border-color:color-mix(in oklch,var(--accent) 40%,var(--line));color:var(--accent-ink);font-weight:500}
 .acl-tokrow{display:grid;grid-template-columns:auto minmax(180px,1fr) auto;gap:8px;align-items:center;margin-top:10px}
+.acl-snipbar{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap;margin-top:10px;padding-top:8px;border-top:1px dashed var(--line)}
+.acl-snipbox{margin-top:12px;padding:12px 14px;border-radius:var(--r-lg);border:1px solid var(--line);background:var(--bg)}
+.acl-snipbox pre{margin:8px 0 0;max-height:260px;overflow:auto;font-size:.73rem;line-height:1.5;white-space:pre-wrap;word-break:break-word}
 .gen-tok-box{margin-top:12px;padding:10px 12px;border-radius:var(--r);border:1px solid color-mix(in oklch,var(--good) 40%,var(--line));
   background:color-mix(in oklch,var(--good) 9%,transparent);font-family:var(--mono);font-size:.74rem}
 .gen-tok-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px}
@@ -966,6 +969,16 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:var(--r-lg);
         <div class="hint" data-i18n="acl.bot.sub">允许指定 Slack Bot ID (B...) 委派任务，强制包裹安全沙箱并限制单线程最大调用轮次。</div>
         <div class="acl-list" id="cfg-caller-bots"></div>
       </div>
+      <div class="acl-block" id="gw-acl-quick-snippets">
+        <div class="head" style="gap:8px;flex-wrap:wrap">
+          <span class="lbl" style="font-size:.78rem" data-i18n="acl.snip.title">客户端接入配置一键导出</span>
+          <span style="flex:1"></span>
+          <button type="button" class="btn line" id="btn-copy-mcp-cursor" data-gwcfg-action="copy-mcp-cursor" data-idx="-1" data-i18n="acl.snip.cursor">复制 Cursor MCP JSON</button>
+          <button type="button" class="btn line" id="btn-copy-mcp-claude" data-gwcfg-action="copy-mcp-claude" data-idx="-1" data-i18n="acl.snip.claude">复制 Claude Desktop JSON</button>
+          <button type="button" class="btn line" id="btn-copy-a2a-curl" data-gwcfg-action="copy-a2a-curl" data-idx="-1" data-i18n="acl.snip.a2a">复制 A2A curl 示例</button>
+        </div>
+        <div id="gw-snippet-box" class="acl-snipbox" hidden></div>
+      </div>
       <div id="gw-gen-tokens" class="gen-tok-box" hidden></div>
       <div style="margin-top:14px">
         <button type="button" class="btn solid" id="btn-save-gw-acl" data-gwcfg-action="save-acl" data-i18n="acl.save">保存外部调用策略</button>
@@ -1170,7 +1183,7 @@ const I18N={
    'worktree.title':'线程 worktree','worktree.sub':'仅可手动移除 clean、无未推送提交的 worktree','worktree.empty':'没有线程 worktree','worktree.active':'活跃','worktree.remove':'移除','worktree.confirm':'移除该 clean worktree？branch 会保留。','worktree.removed':'worktree 已移除，branch 已保留',
    'gw.title':'外部网关（A2A · MCP · 外部 Bot）','gw.sub':'/.well-known/agent.json · /v1/tasks · /mcp','gw.empty':'暂无外部网关任务记录','gw.f.all':'全部','gw.f.bot':'外部 Bot','gw.f.active':'运行中','gw.k.a2a':'A2A 任务','gw.k.mcp':'MCP 调用','gw.k.bot':'外部 Bot','gw.k.active':'运行中 / 完成','gw.k.failed':'失败 / 取消','gw.k.guards':'拦截 / 幂等','gw.k.avg':'均耗 {ms}','gw.k.dedup':'幂等 {n}','gw.k.preflight':'契约拦截 {n}','gw.k.denied':'权限拦截 {n}','gw.pol.none':'未配置 external_callers 或 trusted_caller_bots（仅本地控制面可调用）','gw.pol.caller':'API/MCP 调用方','gw.pol.bot':'Slack 外部 Bot','gw.pol.all':'全部 agent','gw.pol.rounds':'上限 {n} 轮','gw.st.submitted':'排队中','gw.st.working':'运行中','gw.st.completed':'已完成','gw.st.failed':'失败','gw.st.canceled':'已取消','gw.cancel':'取消','gw.confirm':'确定取消进行中的网关任务 {id}？','gw.canceled':'✓ 已取消外部任务 {id}','gw.dedup':'幂等复用',
    'req.title':'输入契约 (required_inputs)','req.none':'无强制字段','req.edit':'编辑契约','req.hint':'零 Token 前置校验必填字段（逗号分隔，如 pr_url, head_sha）；缺失时直接返回结构化错误，不消耗模型额度','req.presets':'常用字段：',
-   'acl.title':'外部调用白名单（A2A · MCP · Slack Bot）','acl.sub':'可视化配置 external_callers 与 trusted_caller_bots；ACL 保存后立即热生效，新写入 .env 的 Bearer 令牌在重启 multi_app 后加载。','acl.readonly':'仅管理员或单节点全部 agent 的 owner 可修改节点级外部白名单。','acl.ext.title':'API / MCP 调用方 (external_callers)','acl.ext.sub':'对应环境变量 SLACK_AGENT_CALLER_TOKEN_<ID>，仅授予 /v1/tasks 与 /mcp 调用权，无控制面权限。','acl.ext.add':'+ 新增调用方','acl.ext.empty':'尚未添加 API / MCP 外部调用方','acl.ext.id':'调用方 ID (caller_id)','acl.ext.desc':'备注说明','acl.ext.tok':'Bearer 令牌 (.env)','acl.ext.tokset':'✓ 已配置令牌','acl.ext.tokunset':'未配置令牌','acl.ext.tokph':'输入新令牌（≥24 字符，留空保持不变）','acl.ext.gen':'自动生成令牌','acl.ext.gendone':'✓ 保存时生成新令牌','acl.bot.title':'Slack 外部协作 Bot (trusted_caller_bots)','acl.bot.sub':'允许指定 Slack Bot ID (B...) 委派任务，强制包裹安全沙箱并限制单线程最大调用轮次。','acl.bot.add':'+ 新增外部 Bot','acl.bot.empty':'尚未添加受信任的外部 Slack Bot','acl.bot.id':'Slack Bot ID (B...)','acl.bot.rounds':'单线程最大轮次','acl.agents.lbl':'允许调用的 agent（不选=全部）：','acl.agents.all':'未勾选时默认允许调用全部本地 agent','acl.del':'删除','acl.save':'保存外部调用策略','acl.saved':'✓ 外部调用策略已保存','acl.tokrestart':'新令牌已写入 .env（重启 multi_app 后加载新令牌；ACL 已热更新）','acl.gentitle':'已生成并写入 .env 的新令牌（仅显示一次，请立即复制）：','acl.copied':'令牌已复制',
+   'acl.title':'外部调用白名单（A2A · MCP · Slack Bot）','acl.sub':'可视化配置 external_callers 与 trusted_caller_bots；ACL 保存后立即热生效，新写入 .env 的 Bearer 令牌在重启 multi_app 后加载。','acl.readonly':'仅管理员或单节点全部 agent 的 owner 可修改节点级外部白名单。','acl.ext.title':'API / MCP 调用方 (external_callers)','acl.ext.sub':'对应环境变量 SLACK_AGENT_CALLER_TOKEN_<ID>，仅授予 /v1/tasks 与 /mcp 调用权，无控制面权限。','acl.ext.add':'+ 新增调用方','acl.ext.empty':'尚未添加 API / MCP 外部调用方','acl.ext.id':'调用方 ID (caller_id)','acl.ext.desc':'备注说明','acl.ext.tok':'Bearer 令牌 (.env)','acl.ext.tokset':'✓ 已配置令牌','acl.ext.tokunset':'未配置令牌','acl.ext.tokph':'输入新令牌（≥24 字符，留空保持不变）','acl.ext.gen':'自动生成令牌','acl.ext.gendone':'✓ 保存时生成新令牌','acl.bot.title':'Slack 外部协作 Bot (trusted_caller_bots)','acl.bot.sub':'允许指定 Slack Bot ID (B...) 委派任务，强制包裹安全沙箱并限制单线程最大调用轮次。','acl.bot.add':'+ 新增外部 Bot','acl.bot.empty':'尚未添加受信任的外部 Slack Bot','acl.bot.id':'Slack Bot ID (B...)','acl.bot.rounds':'单线程最大轮次','acl.agents.lbl':'允许调用的 agent（不选=全部）：','acl.agents.all':'未勾选时默认允许调用全部本地 agent','acl.del':'删除','acl.save':'保存外部调用策略','acl.saved':'✓ 外部调用策略已保存','acl.tokrestart':'新令牌已写入 .env（重启 multi_app 后加载新令牌；ACL 已热更新）','acl.gentitle':'已生成并写入 .env 的新令牌（仅显示一次，请立即复制）：','acl.copied':'令牌已复制','acl.snip.title':'客户端接入配置一键导出','acl.snip.cursor':'复制 Cursor MCP JSON','acl.snip.claude':'复制 Claude Desktop JSON','acl.snip.a2a':'复制 A2A curl 示例','acl.snip.copied.cursor':'✓ 已复制 Cursor MCP 配置 JSON (.cursor/mcp.json)','acl.snip.copied.claude':'✓ 已复制 Claude Desktop 配置 JSON (claude_desktop_config.json)','acl.snip.copied.a2a':'✓ 已复制 A2A HTTP curl 调用示例','acl.snip.hint.cursor':'粘贴至项目 .cursor/mcp.json 或 ~/.cursor/mcp.json（Streamable HTTP /mcp）','acl.snip.hint.claude':'粘贴至 claude_desktop_config.json（本地 stdio 桥接 --mcp-stdio）','acl.snip.hint.a2a':'Google A2A 兼容 HTTP 任务委派（自动预填目标 agent 的 required_inputs）',
    'transcript.threads':'转录线程','transcript.messages':'内存消息','transcript.persisted':'持久消息','transcript.memory':'内存','transcript.database':'SQLite','transcript.warm':'完整','transcript.partial':'待补全','transcript.evictions':'淘汰','transcript.backfills':'回填','transcript.calls':'Slack 调用','transcript.failures':'失败',
    'empty.noagents':'没有智能体。请在「构成」添加并启动 multi_app。',
    'st.busy':'运行中','st.idle':'待机','st.off':'未连接','model.def':'既定模型',
@@ -1242,7 +1255,7 @@ const I18N={
    'worktree.title':'スレッド worktree','worktree.sub':'clean かつ未 push commit のない worktree だけ手動削除できます','worktree.empty':'スレッド worktree はありません','worktree.active':'使用中','worktree.remove':'削除','worktree.confirm':'この clean worktree を削除しますか？branch は保持されます。','worktree.removed':'worktree を削除し、branch を保持しました',
    'gw.title':'外部ゲートウェイ（A2A · MCP · 外部 Bot）','gw.sub':'/.well-known/agent.json · /v1/tasks · /mcp','gw.empty':'外部ゲートウェイのタスク履歴はありません','gw.f.all':'すべて','gw.f.bot':'外部 Bot','gw.f.active':'実行中','gw.k.a2a':'A2A タスク','gw.k.mcp':'MCP 呼出','gw.k.bot':'外部 Bot','gw.k.active':'実行中 / 完了','gw.k.failed':'失敗 / 取消','gw.k.guards':'防御 / 冪等','gw.k.avg':'平均 {ms}','gw.k.dedup':'冪等 {n}','gw.k.preflight':'契約拒否 {n}','gw.k.denied':'権限拒否 {n}','gw.pol.none':'external_callers / trusted_caller_bots 未設定（管理トークンのみ許可）','gw.pol.caller':'API/MCP 呼出元','gw.pol.bot':'Slack 外部 Bot','gw.pol.all':'全 agent','gw.pol.rounds':'上限 {n} 回','gw.st.submitted':'待機中','gw.st.working':'実行中','gw.st.completed':'完了','gw.st.failed':'失敗','gw.st.canceled':'取消済','gw.cancel':'取消','gw.confirm':'実行中の外部タスク {id} をキャンセルしますか？','gw.canceled':'✓ 外部タスク {id} をキャンセルしました','gw.dedup':'冪等再利用',
    'req.title':'入力契約 (required_inputs)','req.none':'必須項目なし','req.edit':'契約を編集','req.hint':'ゼロトークン事前検証の必須項目（カンマ区切り、例: pr_url, head_sha）。不足時は即座に構造化エラーを返します','req.presets':'プリセット：',
-   'acl.title':'外部呼出ホワイトリスト（A2A · MCP · Slack Bot）','acl.sub':'external_callers と trusted_caller_bots を設定します。ACL は即時反映され、新規 .env トークンは multi_app 再起動後に有効になります。','acl.readonly':'ノード全体の外部ホワイトリストは管理者または全ローカル agent の owner のみ編集できます。','acl.ext.title':'API / MCP 呼出元 (external_callers)','acl.ext.sub':'環境変数 SLACK_AGENT_CALLER_TOKEN_<ID> に対応し、/v1/tasks と /mcp のみを許可します。','acl.ext.add':'+ 呼出元を追加','acl.ext.empty':'API / MCP 外部呼出元は未設定です','acl.ext.id':'呼出元 ID (caller_id)','acl.ext.desc':'説明メモ','acl.ext.tok':'Bearer トークン (.env)','acl.ext.tokset':'✓ 設定済','acl.ext.tokunset':'未設定','acl.ext.tokph':'新しいトークン（24文字以上、空欄で維持）','acl.ext.gen':'自動生成','acl.ext.gendone':'✓ 保存時に新規生成','acl.bot.title':'Slack 外部連携 Bot (trusted_caller_bots)','acl.bot.sub':'指定した Slack Bot ID (B...) からの委任を許可し、サンドボックスとスレッド上限回数を適用します。','acl.bot.add':'+ 外部 Bot を追加','acl.bot.empty':'信頼済み外部 Slack Bot は未設定です','acl.bot.id':'Slack Bot ID (B...)','acl.bot.rounds':'スレッド上限回数','acl.agents.lbl':'許可する agent（未選択=すべて）：','acl.agents.all':'未選択の場合は全ローカル agent を許可','acl.del':'削除','acl.save':'外部呼出ポリシーを保存','acl.saved':'✓ 外部呼出ポリシーを保存しました','acl.tokrestart':'新しいトークンを .env に保存しました（multi_app 再起動で反映、ACL は即時反映済）','acl.gentitle':'生成して .env に保存したトークン（一度のみ表示、コピーしてください）：','acl.copied':'トークンをコピーしました',
+   'acl.title':'外部呼出ホワイトリスト（A2A · MCP · Slack Bot）','acl.sub':'external_callers と trusted_caller_bots を設定します。ACL は即時反映され、新規 .env トークンは multi_app 再起動後に有効になります。','acl.readonly':'ノード全体の外部ホワイトリストは管理者または全ローカル agent の owner のみ編集できます。','acl.ext.title':'API / MCP 呼出元 (external_callers)','acl.ext.sub':'環境変数 SLACK_AGENT_CALLER_TOKEN_<ID> に対応し、/v1/tasks と /mcp のみを許可します。','acl.ext.add':'+ 呼出元を追加','acl.ext.empty':'API / MCP 外部呼出元は未設定です','acl.ext.id':'呼出元 ID (caller_id)','acl.ext.desc':'説明メモ','acl.ext.tok':'Bearer トークン (.env)','acl.ext.tokset':'✓ 設定済','acl.ext.tokunset':'未設定','acl.ext.tokph':'新しいトークン（24文字以上、空欄で維持）','acl.ext.gen':'自動生成','acl.ext.gendone':'✓ 保存時に新規生成','acl.bot.title':'Slack 外部連携 Bot (trusted_caller_bots)','acl.bot.sub':'指定した Slack Bot ID (B...) からの委任を許可し、サンドボックスとスレッド上限回数を適用します。','acl.bot.add':'+ 外部 Bot を追加','acl.bot.empty':'信頼済み外部 Slack Bot は未設定です','acl.bot.id':'Slack Bot ID (B...)','acl.bot.rounds':'スレッド上限回数','acl.agents.lbl':'許可する agent（未選択=すべて）：','acl.agents.all':'未選択の場合は全ローカル agent を許可','acl.del':'削除','acl.save':'外部呼出ポリシーを保存','acl.saved':'✓ 外部呼出ポリシーを保存しました','acl.tokrestart':'新しいトークンを .env に保存しました（multi_app 再起動で反映、ACL は即時反映済）','acl.gentitle':'生成して .env に保存したトークン（一度のみ表示、コピーしてください）：','acl.copied':'トークンをコピーしました','acl.snip.title':'クライアント接続設定のワンクリック出力','acl.snip.cursor':'Cursor MCP JSON をコピー','acl.snip.claude':'Claude Desktop JSON をコピー','acl.snip.a2a':'A2A curl 例をコピー','acl.snip.copied.cursor':'✓ Cursor MCP 設定 JSON (.cursor/mcp.json) をコピーしました','acl.snip.copied.claude':'✓ Claude Desktop 設定 JSON (claude_desktop_config.json) をコピーしました','acl.snip.copied.a2a':'✓ A2A HTTP curl 呼出例をコピーしました','acl.snip.hint.cursor':'プロジェクトの .cursor/mcp.json または ~/.cursor/mcp.json に貼り付け（HTTP /mcp）','acl.snip.hint.claude':'claude_desktop_config.json に貼り付け（ローカル stdio ブリッジ --mcp-stdio）','acl.snip.hint.a2a':'Google A2A 互換 HTTP タスク委任（対象 agent の required_inputs を自動補完）',
    'transcript.threads':'履歴スレッド','transcript.messages':'メモリ内メッセージ','transcript.persisted':'永続メッセージ','transcript.memory':'メモリ','transcript.database':'SQLite','transcript.warm':'完全','transcript.partial':'補完待ち','transcript.evictions':'退避','transcript.backfills':'バックフィル','transcript.calls':'Slack 呼出','transcript.failures':'失敗',
    'empty.noagents':'エージェントがありません。「構成」で追加し multi_app を起動してください。',
    'st.busy':'実行中','st.idle':'待機','st.off':'未接続','model.def':'既定モデル',
@@ -1314,7 +1327,7 @@ const I18N={
    'worktree.title':'Thread worktrees','worktree.sub':'Only clean worktrees with no unpushed commits can be removed manually','worktree.empty':'No thread worktrees','worktree.active':'active','worktree.remove':'Remove','worktree.confirm':'Remove this clean worktree? Its branch will be retained.','worktree.removed':'Worktree removed; branch retained',
    'gw.title':'External Gateway (A2A · MCP · Caller Bots)','gw.sub':'/.well-known/agent.json · /v1/tasks · /mcp','gw.empty':'No external gateway tasks recorded yet','gw.f.all':'All','gw.f.bot':'Slack Bot','gw.f.active':'Active','gw.k.a2a':'A2A tasks','gw.k.mcp':'MCP calls','gw.k.bot':'Slack bots','gw.k.active':'Active / Done','gw.k.failed':'Failed / Canceled','gw.k.guards':'Guards / Idem','gw.k.avg':'avg {ms}','gw.k.dedup':'idem {n}','gw.k.preflight':'preflight {n}','gw.k.denied':'denied {n}','gw.pol.none':'No external_callers or trusted_caller_bots configured (operator-only)','gw.pol.caller':'API/MCP caller','gw.pol.bot':'Slack bot','gw.pol.all':'all agents','gw.pol.rounds':'max {n} rounds','gw.st.submitted':'Queued','gw.st.working':'Working','gw.st.completed':'Completed','gw.st.failed':'Failed','gw.st.canceled':'Canceled','gw.cancel':'Cancel','gw.confirm':'Cancel in-flight gateway task {id}?','gw.canceled':'✓ Canceled gateway task {id}','gw.dedup':'deduplicated',
    'req.title':'Input contract (required_inputs)','req.none':'no required fields','req.edit':'Edit contract','req.hint':'Zero-token preflight required fields (comma-separated, e.g. pr_url, head_sha); rejects missing inputs before LLM invocation','req.presets':'Presets:',
-   'acl.title':'External Caller Whitelist (A2A · MCP · Slack Bots)','acl.sub':'Configure external_callers and trusted_caller_bots visually; ACLs hot-reload immediately while new .env Bearer tokens load on multi_app restart.','acl.readonly':'Only an admin or the sole owner of all local agents can edit node-wide external whitelists.','acl.ext.title':'API / MCP Callers (external_callers)','acl.ext.sub':'Paired with SLACK_AGENT_CALLER_TOKEN_<ID>; grants /v1/tasks and /mcp access without operator privileges.','acl.ext.add':'+ Add caller','acl.ext.empty':'No external API / MCP callers configured','acl.ext.id':'Caller ID (caller_id)','acl.ext.desc':'Description','acl.ext.tok':'Bearer token (.env)','acl.ext.tokset':'✓ token set','acl.ext.tokunset':'token unset','acl.ext.tokph':'Paste new token (>=24 chars; blank keeps existing)','acl.ext.gen':'Generate token','acl.ext.gendone':'✓ generate on save','acl.bot.title':'Slack Caller Bots (trusted_caller_bots)','acl.bot.sub':'Allow specific Slack Bot IDs (B...) to delegate tasks with prompt sandboxing and per-thread round caps.','acl.bot.add':'+ Add Slack bot','acl.bot.empty':'No trusted external Slack bots configured','acl.bot.id':'Slack Bot ID (B...)','acl.bot.rounds':'Max rounds / thread','acl.agents.lbl':'Allowed agents (none = all):','acl.agents.all':'Leaving all unchecked allows invoking all local agents','acl.del':'Remove','acl.save':'Save external access policy','acl.saved':'✓ External access policy saved','acl.tokrestart':'New token written to .env (restart multi_app to load new token; ACLs hot-reloaded)','acl.gentitle':'Generated token(s) saved to .env (shown once — copy now):','acl.copied':'Token copied',
+   'acl.title':'External Caller Whitelist (A2A · MCP · Slack Bots)','acl.sub':'Configure external_callers and trusted_caller_bots visually; ACLs hot-reload immediately while new .env Bearer tokens load on multi_app restart.','acl.readonly':'Only an admin or the sole owner of all local agents can edit node-wide external whitelists.','acl.ext.title':'API / MCP Callers (external_callers)','acl.ext.sub':'Paired with SLACK_AGENT_CALLER_TOKEN_<ID>; grants /v1/tasks and /mcp access without operator privileges.','acl.ext.add':'+ Add caller','acl.ext.empty':'No external API / MCP callers configured','acl.ext.id':'Caller ID (caller_id)','acl.ext.desc':'Description','acl.ext.tok':'Bearer token (.env)','acl.ext.tokset':'✓ token set','acl.ext.tokunset':'token unset','acl.ext.tokph':'Paste new token (>=24 chars; blank keeps existing)','acl.ext.gen':'Generate token','acl.ext.gendone':'✓ generate on save','acl.bot.title':'Slack Caller Bots (trusted_caller_bots)','acl.bot.sub':'Allow specific Slack Bot IDs (B...) to delegate tasks with prompt sandboxing and per-thread round caps.','acl.bot.add':'+ Add Slack bot','acl.bot.empty':'No trusted external Slack bots configured','acl.bot.id':'Slack Bot ID (B...)','acl.bot.rounds':'Max rounds / thread','acl.agents.lbl':'Allowed agents (none = all):','acl.agents.all':'Leaving all unchecked allows invoking all local agents','acl.del':'Remove','acl.save':'Save external access policy','acl.saved':'✓ External access policy saved','acl.tokrestart':'New token written to .env (restart multi_app to load new token; ACLs hot-reloaded)','acl.gentitle':'Generated token(s) saved to .env (shown once — copy now):','acl.copied':'Token copied','acl.snip.title':'One-click client config & curl export','acl.snip.cursor':'Copy Cursor MCP JSON','acl.snip.claude':'Copy Claude Desktop JSON','acl.snip.a2a':'Copy A2A curl example','acl.snip.copied.cursor':'✓ Copied Cursor MCP config JSON (.cursor/mcp.json)','acl.snip.copied.claude':'✓ Copied Claude Desktop config JSON (claude_desktop_config.json)','acl.snip.copied.a2a':'✓ Copied A2A HTTP curl example','acl.snip.hint.cursor':'Paste into .cursor/mcp.json or ~/.cursor/mcp.json (Streamable HTTP /mcp)','acl.snip.hint.claude':'Paste into claude_desktop_config.json (local stdio bridge --mcp-stdio)','acl.snip.hint.a2a':'Google A2A HTTP task delegation (pre-fills target agent required_inputs)',
    'transcript.threads':'transcript threads','transcript.messages':'memory messages','transcript.persisted':'persisted messages','transcript.memory':'memory','transcript.database':'SQLite','transcript.warm':'complete','transcript.partial':'partial','transcript.evictions':'evictions','transcript.backfills':'backfills','transcript.calls':'Slack calls','transcript.failures':'failures',
    'empty.noagents':'No agents. Add one under Setup and start multi_app.',
    'st.busy':'Running','st.idle':'Idle','st.off':'Offline','model.def':'default model',
@@ -2249,7 +2262,8 @@ async function saveReqInputs(n,card){
   }
 }
 
-let CFG_AGENT_NAMES=[], CFG_CAN_EDIT_ACL=true, CFG_EXT_CALLERS=[], CFG_CALLER_BOTS=[];
+let CFG_AGENTS_META=[], CFG_AGENT_NAMES=[], CFG_CAN_EDIT_ACL=true, CFG_EXT_CALLERS=[], CFG_CALLER_BOTS=[];
+let CFG_GW_BASE='http://127.0.0.1:8766', CFG_MCP_STDIO={command:'python3',args:['multi_app.py','--mcp-stdio']}, LAST_GENERATED_TOKENS={}, LAST_GW_SNIPPET='';
 function renderAgentCheckPills(selected,disabled){
   const sel=Array.isArray(selected)?selected:[];
   return CFG_AGENT_NAMES.map(ag=>`<button type="button" class="acl-agbtn${sel.includes(ag)?' on':''}" data-gwcfg-agent="${esc(ag)}" ${disabled?'disabled':''}>${esc(ag)}</button>`).join('');
@@ -2281,6 +2295,11 @@ function renderExtCallersList(){
       <div class="acl-agents" title="${esc(t('acl.agents.all'))}">
         <span class="faint" style="font-size:.72rem">${esc(t('acl.agents.lbl'))}</span>
         ${renderAgentCheckPills(c.allowed_agents||[],dis)}
+      </div>
+      <div class="acl-snipbar">
+        <button type="button" class="btn line" data-gwcfg-action="copy-mcp-cursor" data-idx="${idx}">${esc(t('acl.snip.cursor'))}</button>
+        <button type="button" class="btn line" data-gwcfg-action="copy-mcp-claude" data-idx="${idx}">${esc(t('acl.snip.claude'))}</button>
+        <button type="button" class="btn line" data-gwcfg-action="copy-a2a-curl" data-idx="${idx}">${esc(t('acl.snip.a2a'))}</button>
       </div>
     </div>`;
   }).join('');
@@ -2328,8 +2347,86 @@ function syncAclDomToState(){
     item.allowed_agents=[...row.querySelectorAll('.acl-agbtn.on')].map(b=>b.dataset.gwcfgAgent).filter(Boolean);
   });
 }
+function resolveSnippetCaller(idx){
+  syncAclDomToState();
+  const n=Number(idx);
+  if(Number.isInteger(n)&&n>=0&&CFG_EXT_CALLERS[n])return CFG_EXT_CALLERS[n];
+  return CFG_EXT_CALLERS[0]||{caller_id:'orchestrator',allowed_agents:[],token:''};
+}
+function resolveCallerBearerToken(caller,forShell){
+  const cid=String((caller&&caller.caller_id)||'orchestrator').trim().toLowerCase()||'orchestrator';
+  const envKey='SLACK_AGENT_CALLER_TOKEN_'+cid.toUpperCase().replace(/[^A-Z0-9_]/g,'_');
+  const mem=LAST_GENERATED_TOKENS[cid]||String((caller&&caller.token)||'').trim();
+  if(mem)return mem;
+  return forShell?('${'+envKey+'}'):('<'+envKey+'>');
+}
+function buildCursorMcpJson(idx){
+  const caller=resolveSnippetCaller(idx);
+  const base=safeHttpUrl(CFG_GW_BASE)||'http://127.0.0.1:8766';
+  const cleanBase=base.replace(/\/+$/,'');
+  const tok=resolveCallerBearerToken(caller,false);
+  return JSON.stringify({
+    mcpServers:{
+      'slack-agent-team':{
+        url:cleanBase+'/mcp',
+        headers:{
+          Authorization:'Bearer '+tok
+        }
+      }
+    }
+  },null,2);
+}
+function buildClaudeDesktopMcpJson(){
+  const entry={
+    command:String((CFG_MCP_STDIO&&CFG_MCP_STDIO.command)||'python3'),
+    args:Array.isArray(CFG_MCP_STDIO&&CFG_MCP_STDIO.args)?CFG_MCP_STDIO.args:['multi_app.py','--mcp-stdio']
+  };
+  if(CFG_MCP_STDIO&&CFG_MCP_STDIO.cwd)entry.cwd=String(CFG_MCP_STDIO.cwd);
+  return JSON.stringify({mcpServers:{'slack-agent-team':entry}},null,2);
+}
+function buildA2aCurlSnippet(idx){
+  const caller=resolveSnippetCaller(idx);
+  const base=(safeHttpUrl(CFG_GW_BASE)||'http://127.0.0.1:8766').replace(/\/+$/,'');
+  const allowed=Array.isArray(caller&&caller.allowed_agents)?caller.allowed_agents:[];
+  const targetAgent=allowed[0]||CFG_AGENT_NAMES[0]||'dev';
+  const agMeta=(CFG_AGENTS_META||[]).find(a=>a&&a.name===targetAgent)||{};
+  const reqList=Array.isArray(agMeta.required_inputs)?agMeta.required_inputs:[];
+  const inputsObj={};
+  reqList.forEach(f=>{if(f)inputsObj[f]='<'+f+'>';});
+  const bodyObj={target_agent:targetAgent,goal:'Review changes and return structured findings'};
+  if(Object.keys(inputsObj).length)bodyObj.inputs=inputsObj;
+  bodyObj.wait=true;
+  const bodyJson=JSON.stringify(bodyObj,null,2).replace(/'/g,"'\\''");
+  const tok=resolveCallerBearerToken(caller,true);
+  return [
+    '# 1. Agent Card discovery',
+    'curl -sS '+base+'/.well-known/agent.json',
+    '',
+    '# 2. Delegate task via Google A2A-compatible HTTP endpoint',
+    'curl -sS -X POST '+base+'/v1/tasks \\',
+    '  -H "Authorization: Bearer '+tok+'" \\',
+    '  -H "Content-Type: application/json" \\',
+    "  -d '"+bodyJson+"'"
+  ].join('\n');
+}
+async function copyAndPreviewGatewaySnippet(kind,idx){
+  let text='', label='', hint='', toastKey='';
+  if(kind==='cursor'){text=buildCursorMcpJson(idx);label=t('acl.snip.cursor');hint=t('acl.snip.hint.cursor');toastKey='acl.snip.copied.cursor';}
+  else if(kind==='claude'){text=buildClaudeDesktopMcpJson();label=t('acl.snip.claude');hint=t('acl.snip.hint.claude');toastKey='acl.snip.copied.claude';}
+  else{text=buildA2aCurlSnippet(idx);label=t('acl.snip.a2a');hint=t('acl.snip.hint.a2a');toastKey='acl.snip.copied.a2a';}
+  LAST_GW_SNIPPET=text;
+  const box=$('#gw-snippet-box');
+  if(box){
+    box.hidden=false;
+    box.innerHTML=`<div class="head" style="gap:8px;flex-wrap:wrap"><b>${esc(label)}</b><span class="faint" style="font-size:.72rem">${esc(hint)}</span><span style="flex:1"></span><button type="button" class="btn line" data-gwcfg-action="copy-preview">${esc(t('rules.copy'))}</button><button type="button" class="btn text" data-gwcfg-action="close-preview">✕</button></div><pre id="gw-snippet-pre">${esc(text)}</pre>`;
+  }
+  try{await copyGuideText(text);toast(t(toastKey));}catch(e){toast(t(toastKey));}
+}
 function renderGatewayAclEditor(st){
+  if(Array.isArray(st.agents)&&st.agents.length&&('required_inputs' in (st.agents[0]||{})))CFG_AGENTS_META=st.agents;
   CFG_AGENT_NAMES=(st.agents||[]).map(a=>a.name).filter(Boolean);
+  if(st.gateway_base_url)CFG_GW_BASE=String(st.gateway_base_url);
+  if(st.mcp_stdio&&typeof st.mcp_stdio==='object')CFG_MCP_STDIO=st.mcp_stdio;
   CFG_CAN_EDIT_ACL=st.can_edit_gateway_acl!==false;
   CFG_EXT_CALLERS=(st.external_callers||[]).map(x=>Object.assign({token:'',generate_token:false},x));
   CFG_CALLER_BOTS=(st.trusted_caller_bots||[]).map(x=>Object.assign({},x));
@@ -2371,8 +2468,9 @@ async function saveGatewayAcl(){
   }
   m.className='msg ok';
   m.textContent=r.token_restart_hint?(t('acl.saved')+' · '+t('acl.tokrestart')):(t('acl.saved')+' ('+savedMsg(r,'')+')');
-  renderGatewayAclEditor({agents:CFG_AGENT_NAMES.map(n=>({name:n})),can_edit_gateway_acl:true,external_callers:r.external_callers||[],trusted_caller_bots:r.trusted_caller_bots||[]});
   const gen=r.generated_tokens||{};
+  Object.keys(gen).forEach(k=>{LAST_GENERATED_TOKENS[String(k).toLowerCase()]=String(gen[k]||'');});
+  renderGatewayAclEditor({agents:CFG_AGENTS_META.length?CFG_AGENTS_META:CFG_AGENT_NAMES.map(n=>({name:n})),can_edit_gateway_acl:true,external_callers:r.external_callers||[],trusted_caller_bots:r.trusted_caller_bots||[],gateway_base_url:r.gateway_base_url||CFG_GW_BASE,mcp_stdio:r.mcp_stdio||CFG_MCP_STDIO});
   const genKeys=Object.keys(gen);
   if(genBox&&genKeys.length){
     genBox.hidden=false;
@@ -2697,6 +2795,11 @@ document.addEventListener('click',event=>{
     else if(act==='add-bot'){syncAclDomToState();CFG_CALLER_BOTS.push({bot_id:'',max_rounds_per_thread:4,allowed_agents:[]});renderCallerBotsList();}
     else if(act==='del-bot'){syncAclDomToState();CFG_CALLER_BOTS.splice(Number(gwAct.dataset.idx),1);renderCallerBotsList();}
     else if(act==='save-acl'){saveGatewayAcl();}
+    else if(act==='copy-mcp-cursor'){copyAndPreviewGatewaySnippet('cursor',gwAct.dataset.idx);}
+    else if(act==='copy-mcp-claude'){copyAndPreviewGatewaySnippet('claude',gwAct.dataset.idx);}
+    else if(act==='copy-a2a-curl'){copyAndPreviewGatewaySnippet('a2a',gwAct.dataset.idx);}
+    else if(act==='copy-preview'){if(LAST_GW_SNIPPET)copyGuideText(LAST_GW_SNIPPET).then(()=>toast(t('acl.copied'))).catch(()=>{});}
+    else if(act==='close-preview'){const box=$('#gw-snippet-box');if(box){box.hidden=true;box.innerHTML='';}}
     return;
   }
   const control=event.target.closest&&event.target.closest('[data-action]');

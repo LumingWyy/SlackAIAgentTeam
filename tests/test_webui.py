@@ -2986,3 +2986,100 @@ agents:
     p_ci = gw_auth.authenticate(f"Bearer {explicit_ci_tok}")
     assert p_ci is not None and p_ci.caller_id == "github_ci"
     assert p_ci.can_invoke("bob_rev") is True
+
+
+def test_gateway_client_snippet_export_buttons_i18n_and_state_hints(
+    tmp_path, monkeypatch
+):
+    html = webui.INDEX_HTML
+    script = _main_script(html)
+    for key in (
+        "acl.snip.title",
+        "acl.snip.cursor",
+        "acl.snip.claude",
+        "acl.snip.a2a",
+        "acl.snip.copied.cursor",
+        "acl.snip.copied.claude",
+        "acl.snip.copied.a2a",
+        "acl.snip.hint.cursor",
+        "acl.snip.hint.claude",
+        "acl.snip.hint.a2a",
+    ):
+        assert html.count(f"'{key}':") >= 3, f"missing i18n key {key}"
+    assert 'id="gw-acl-quick-snippets"' in html
+    assert 'id="btn-copy-mcp-cursor"' in html
+    assert 'id="btn-copy-mcp-claude"' in html
+    assert 'id="btn-copy-a2a-curl"' in html
+    assert 'id="gw-snippet-box"' in html
+    assert "function buildCursorMcpJson" in script
+    assert "function buildClaudeDesktopMcpJson" in script
+    assert "function buildA2aCurlSnippet" in script
+
+    node = shutil.which("node")
+    if node:
+        start = script.index("let CFG_AGENTS_META=")
+        end = script.index("async function copyAndPreviewGatewaySnippet")
+        harness = tmp_path / "snip.js"
+        harness.write_text(
+            "const location={origin:'http://127.0.0.1:8765'};\n"
+            "const document={querySelectorAll:()=>[]};\n"
+            "const $=()=>null;const esc=s=>String(s??'');const t=k=>k;\n"
+            "function safeHttpUrl(v){try{const u=new URL(String(v||''),location.origin);"
+            "return (u.protocol==='http:'||u.protocol==='https:')?u.href:'';}catch(e){return '';}}\n"
+            "function syncAclDomToState(){}\n"
+            + script[start:end]
+            + "\nCFG_GW_BASE='http://127.0.0.1:8766/';\n"
+            + "CFG_MCP_STDIO={command:'python3',args:['multi_app.py','--mcp-stdio'],cwd:'.'};\n"
+            + "CFG_AGENTS_META=[{name:'alice_dev',required_inputs:['pr_url','head_sha']}];\n"
+            + "CFG_AGENT_NAMES=['alice_dev'];\n"
+            + "CFG_EXT_CALLERS=[{caller_id:'cursor_ide',allowed_agents:['alice_dev'],token:''}];\n"
+            + "const c0=JSON.parse(buildCursorMcpJson(0));\n"
+            + "LAST_GENERATED_TOKENS['cursor_ide']='demo_generated_secret_value_123456';\n"
+            + "const c1=JSON.parse(buildCursorMcpJson(0));\n"
+            + "const claudeCfg=JSON.parse(buildClaudeDesktopMcpJson());\n"
+            + "const curlTxt=buildA2aCurlSnippet(0);\n"
+            + "console.log(JSON.stringify({c0,c1,claudeCfg,curlTxt}));\n",
+            encoding="utf-8",
+        )
+        out = json.loads(
+            subprocess.run(
+                [node, str(harness)], capture_output=True, text=True, check=True
+            ).stdout
+        )
+        assert (
+            out["c0"]["mcpServers"]["slack-agent-team"]["url"]
+            == "http://127.0.0.1:8766/mcp"
+        )
+        assert (
+            "SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE"
+            in out["c0"]["mcpServers"]["slack-agent-team"]["headers"]["Authorization"]
+        )
+        assert (
+            "demo_generated_secret_value_123456"
+            in out["c1"]["mcpServers"]["slack-agent-team"]["headers"]["Authorization"]
+        )
+        assert out["claudeCfg"]["mcpServers"]["slack-agent-team"] == {
+            "command": "python3",
+            "args": ["multi_app.py", "--mcp-stdio"],
+            "cwd": ".",
+        }
+        assert "http://127.0.0.1:8766/.well-known/agent.json" in out["curlTxt"]
+        assert "http://127.0.0.1:8766/v1/tasks" in out["curlTxt"]
+        assert "demo_generated_secret_value_123456" in out["curlTxt"]
+        assert '"target_agent": "alice_dev"' in out["curlTxt"]
+        assert '"pr_url": "<pr_url>"' in out["curlTxt"]
+        assert '"head_sha": "<head_sha>"' in out["curlTxt"]
+
+    monkeypatch.setattr(webui, "ADMIN_BASE", "http://127.0.0.1:9876/")
+    hints_scoped = webui._gateway_client_hints(include_host_paths=False)
+    hints_admin = webui._gateway_client_hints(include_host_paths=True)
+    assert hints_scoped == {
+        "gateway_base_url": "http://127.0.0.1:9876",
+        "mcp_stdio": {
+            "command": "python3",
+            "args": ["multi_app.py", "--mcp-stdio"],
+        },
+    }
+    assert hints_admin["gateway_base_url"] == "http://127.0.0.1:9876"
+    assert hints_admin["mcp_stdio"]["cwd"] == str(webui.BASE_DIR)
+    assert "--mcp-stdio" in hints_admin["mcp_stdio"]["args"]

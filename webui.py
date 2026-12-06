@@ -626,6 +626,31 @@ def _format_state_gateway_acl(
     return ext_out, bots_out
 
 
+def _gateway_client_hints(*, include_host_paths: bool) -> dict[str, Any]:
+    """Client connection metadata for WebUI MCP JSON & A2A curl generators."""
+    base_url = (
+        str(ADMIN_BASE or "http://127.0.0.1:8766").strip().rstrip("/")
+        or "http://127.0.0.1:8766"
+    )
+    venv_py = BASE_DIR / ".venv" / "bin" / "python"
+    if include_host_paths:
+        py_cmd = str(venv_py) if venv_py.exists() else sys.executable
+        stdio_info: dict[str, Any] = {
+            "command": py_cmd,
+            "args": [str(BASE_DIR / "multi_app.py"), "--mcp-stdio"],
+            "cwd": str(BASE_DIR),
+        }
+    else:
+        stdio_info = {
+            "command": "python3",
+            "args": ["multi_app.py", "--mcp-stdio"],
+        }
+    return {
+        "gateway_base_url": base_url,
+        "mcp_stdio": stdio_info,
+    }
+
+
 async def h_state(request: web.Request) -> web.Response:
     raw = read_yaml()
     env = read_env_file()
@@ -718,6 +743,7 @@ async def h_state(request: web.Request) -> web.Response:
             "can_edit_gateway_acl": can_edit_acl,
             "external_callers": ext_callers_state,
             "trusted_caller_bots": caller_bots_state,
+            **_gateway_client_hints(include_host_paths=can_edit_acl),
         }
     )
 
@@ -1191,6 +1217,7 @@ async def h_save_gateway_config(request: web.Request) -> web.Response:
             "trusted_caller_bots": bots_state,
             "generated_tokens": generated_tokens,
             "token_restart_hint": bool(env_updates),
+            **_gateway_client_hints(include_host_paths=True),
             "reload": await _admin_reload(),
         }
     )
