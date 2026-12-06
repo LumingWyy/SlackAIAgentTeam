@@ -7,7 +7,8 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from multi_core import ProjectPolicy
+from multi_core import CallerBotPolicy, ProjectPolicy
+from slack_agent_team.gateway.auth import ExternalCallerPolicy
 from slack_agent_team.runtime.drivers import DEFAULT_OPENAI_MODEL
 from worktree_manager import RepoSpec, WorktreePlan
 
@@ -58,6 +59,7 @@ class AgentConfig:
     auto_routing_tiers: dict[str, dict[str, dict[str, str]]] = field(
         default_factory=dict
     )
+    required_inputs: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if (
@@ -117,6 +119,7 @@ class ExecutionConfig:
         default_factory=dict,
         hash=False,
     )
+    required_inputs: tuple[str, ...] = ()
 
     @classmethod
     def from_agent_config(cls, config: AgentConfig) -> ExecutionConfig:
@@ -164,6 +167,9 @@ class ExecutionConfig:
                 getattr(config, "auto_routing_cache_policy", "auto") or "auto"
             ),
             auto_routing_tiers=copy.deepcopy(config.auto_routing_tiers),
+            required_inputs=tuple(
+                getattr(config, "required_inputs", ()) or ()
+            ),
         )
 
 
@@ -214,6 +220,12 @@ class GlobalConfig:
     github_repo: str | None
     patrol_channel: str | None
     trusted_feed_bots: set[str] = field(default_factory=set)
+    trusted_caller_bots: dict[str, CallerBotPolicy] = field(
+        default_factory=dict
+    )
+    external_callers: dict[str, ExternalCallerPolicy] = field(
+        default_factory=dict
+    )
     node_id: str = ""
     node_max_concurrency: int = 2
     node_max_queue: int = 10

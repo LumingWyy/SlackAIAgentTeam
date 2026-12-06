@@ -23,6 +23,7 @@ from urllib.parse import quote, unquote, urlparse
 # Slack user IDs start with U/W; do not match <#C..> channels or <!here>
 MENTION_RE = re.compile(r"<@([UW][A-Z0-9]+)>")
 HANDOFF_PREFIX = "HANDOFF "
+HANDOFF_RESULT_PREFIX = "HANDOFF_RESULT "
 GITHUB_OWNER_RE = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 )
@@ -91,14 +92,68 @@ def eligible_channel_agent_names(
 
 
 @dataclass(frozen=True)
+class CallerBotPolicy:
+    """Controlled activation policy for an external Slack bot caller."""
+
+    bot_id: str
+    allowed_agents: frozenset[str] = frozenset()
+    max_rounds_per_thread: int = 2
+
+    def allows_agent(self, agent_name: str) -> bool:
+        return not self.allowed_agents or agent_name in self.allowed_agents
+
+
+@dataclass(frozen=True)
 class Handoff:
-    """A small, credential-free agent-to-agent delegation envelope."""
+    """A small, credential-free agent-to-agent delegation envelope (v1 & v2)."""
 
     target_agent_id: str
     goal: str
     task_id: str = ""
     done_criteria: tuple[str, ...] = ()
     artifact: str = ""
+    idempotency_key: str = ""
+    reply_to: str = ""
+    context_urls: tuple[str, ...] = ()
+    inputs: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def inputs_dict(self) -> dict[str, str]:
+        return dict(self.inputs)
+
+
+@dataclass(frozen=True)
+class HandoffResult:
+    """Machine-readable completion receipt paired with ``HANDOFF``."""
+
+    task_id: str
+    agent_id: str
+    status: str  # "completed" | "blocked" | "needs_clarification" | "failed"
+    summary: str
+    artifacts: tuple[str, ...] = ()
+    idempotency_key: str = ""
+    route_model: str = ""
+    route_difficulty: str = ""
+    error_code: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "task_id": self.task_id,
+            "agent_id": self.agent_id,
+            "status": self.status,
+            "summary": self.summary,
+        }
+        if self.artifacts:
+            payload["artifacts"] = list(self.artifacts)
+        if self.idempotency_key:
+            payload["idempotency_key"] = self.idempotency_key
+        if self.route_model:
+            payload["route_model"] = self.route_model
+        if self.route_difficulty:
+            payload["route_difficulty"] = self.route_difficulty
+        if self.error_code:
+            payload["error_code"] = self.error_code
+        return payload
 
 
 def format_handoff(handoff: Handoff, target_user_id: str = "") -> str:
@@ -118,8 +173,23 @@ def format_handoff(handoff: Handoff, target_user_id: str = "") -> str:
         payload["done_criteria"] = list(handoff.done_criteria)
     if handoff.artifact:
         payload["artifact"] = handoff.artifact
+    if handoff.idempotency_key:
+        payload["idempotency_key"] = handoff.idempotency_key
+    if handoff.reply_to:
+        payload["reply_to"] = handoff.reply_to
+    if handoff.context_urls:
+        payload["context_urls"] = list(handoff.context_urls)
+    if handoff.inputs:
+        payload["inputs"] = dict(handoff.inputs)
     mention = f"\n<@{target_user_id}>" if target_user_id else ""
     return HANDOFF_PREFIX + json.dumps(payload, ensure_ascii=False) + mention
+
+
+def format_handoff_result(result: HandoffResult) -> str:
+    """Format a single-line machine-readable ``HANDOFF_RESULT {...}`` receipt."""
+    return HANDOFF_RESULT_PREFIX + json.dumps(
+        result.to_dict(), ensure_ascii=False
+    )
 
 
 @dataclass(frozen=True)
@@ -388,14 +458,170 @@ def parse_handoff(text: str) -> Handoff | None:
             )
         else:
             return None
+        raw_urls = payload.get("context_urls")
+        if raw_urls is None:
+            context_urls = ()
+        elif isinstance(raw_urls, str):
+            context_urls = (raw_urls.strip(),) if raw_urls.strip() else ()
+        elif isinstance(raw_urls, (list, tuple)):
+            context_urls = tuple(
+                str(item).strip() for item in raw_urls if str(item).strip()
+            )
+        else:
+            return None
+        raw_inputs = payload.get("inputs")
+        if raw_inputs is None:
+            inputs_pairs: tuple[tuple[str, str], ...] = ()
+        elif isinstance(raw_inputs, dict):
+            inputs_pairs = tuple(
+                (str(k).strip(), str(v).strip())
+                for k, v in raw_inputs.items()
+                if str(k).strip() and v is not None and str(v).strip()
+            )
+        else:
+            return None
         return Handoff(
             target_agent_id=target,
             goal=goal,
             task_id=str(payload.get("task_id") or "").strip(),
             done_criteria=criteria,
             artifact=str(payload.get("artifact") or "").strip(),
+            idempotency_key=str(payload.get("idempotency_key") or "").strip(),
+            reply_to=str(payload.get("reply_to") or "").strip(),
+            context_urls=context_urls,
+            inputs=inputs_pairs,
         )
     return None
+
+
+_VALID_HANDOFF_RESULT_STATUSES = frozenset(
+    {"completed", "blocked", "needs_clarification", "failed"}
+)
+
+
+def parse_handoff_result(text: str) -> HandoffResult | None:
+    """Parse the first non-fenced column-zero ``HANDOFF_RESULT {...}`` receipt."""
+    for line, fenced in _markdown_lines(text or ""):
+        if fenced or not line.startswith(HANDOFF_RESULT_PREFIX):
+            continue
+        try:
+            payload = json.loads(line[len(HANDOFF_RESULT_PREFIX) :])
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        agent_id = str(payload.get("agent_id") or "").strip()
+        status = str(payload.get("status") or "").strip().lower()
+        summary = str(payload.get("summary") or "").strip()
+        if not agent_id or status not in _VALID_HANDOFF_RESULT_STATUSES:
+            return None
+        raw_artifacts = payload.get("artifacts")
+        if raw_artifacts is None:
+            artifacts = ()
+        elif isinstance(raw_artifacts, str):
+            artifacts = (
+                (raw_artifacts.strip(),) if raw_artifacts.strip() else ()
+            )
+        elif isinstance(raw_artifacts, (list, tuple)):
+            artifacts = tuple(
+                str(a).strip() for a in raw_artifacts if str(a).strip()
+            )
+        else:
+            return None
+        return HandoffResult(
+            task_id=str(payload.get("task_id") or "").strip(),
+            agent_id=agent_id,
+            status=status,
+            summary=summary,
+            artifacts=artifacts,
+            idempotency_key=str(payload.get("idempotency_key") or "").strip(),
+            route_model=str(payload.get("route_model") or "").strip(),
+            route_difficulty=str(
+                payload.get("route_difficulty") or ""
+            ).strip(),
+            error_code=str(payload.get("error_code") or "").strip(),
+        )
+    return None
+
+
+def append_handoff_result(reply_text: str, receipt: HandoffResult) -> str:
+    """Append ``HANDOFF_RESULT {...}`` at column zero unless already present."""
+    if parse_handoff_result(reply_text) is not None:
+        return reply_text
+    line = format_handoff_result(receipt)
+    base = (reply_text or "").rstrip()
+    return f"{base}\n\n{line}" if base else line
+
+
+_INPUT_PR_RE = re.compile(
+    r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+|\bPR\s*#?\d+\b",
+    re.IGNORECASE,
+)
+_INPUT_ISSUE_RE = re.compile(
+    r"https?://github\.com/[^/\s]+/[^/\s]+/issues/\d+|(?<!\w)#\d+\b",
+    re.IGNORECASE,
+)
+_INPUT_SHA_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
+_INPUT_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def validate_agent_input_contract(
+    required_inputs: Iterable[str],
+    *,
+    text: str = "",
+    handoff: Handoff | None = None,
+    inputs: Mapping[str, object] | None = None,
+) -> tuple[str, ...]:
+    """Fast-fail check for required inputs before spending an LLM turn.
+
+    Returns a tuple of missing field names (empty tuple when satisfied).
+    """
+    reqs = [str(item).strip() for item in (required_inputs or ()) if str(item).strip()]
+    if not reqs:
+        return ()
+    merged_inputs: dict[str, str] = {}
+    if handoff is not None:
+        for k, v in handoff.inputs:
+            merged_inputs[k.lower()] = v
+        if handoff.artifact:
+            merged_inputs.setdefault("artifact", handoff.artifact)
+        if handoff.task_id:
+            merged_inputs.setdefault("task_id", handoff.task_id)
+    if inputs:
+        for k, v in inputs.items():
+            if v is not None and str(v).strip():
+                merged_inputs[str(k).strip().lower()] = str(v).strip()
+
+    haystack_parts = [text or ""]
+    if handoff is not None:
+        haystack_parts.extend([handoff.goal, handoff.artifact, *handoff.context_urls])
+    haystack = "\n".join(p for p in haystack_parts if p)
+
+    missing: list[str] = []
+    for field_name in reqs:
+        key = field_name.lower()
+        if merged_inputs.get(key):
+            continue
+        kv_pat = re.compile(
+            rf"(?:^|[\s,;(\[]){re.escape(field_name)}\s*[=:]\s*\S+",
+            re.IGNORECASE,
+        )
+        if kv_pat.search(haystack):
+            continue
+        if key in {"pr", "pr_url", "pull_request"} and _INPUT_PR_RE.search(haystack):
+            continue
+        if key in {"issue", "issue_url", "issue_number"} and _INPUT_ISSUE_RE.search(
+            haystack
+        ):
+            continue
+        if key in {"sha", "head_sha", "commit", "commit_sha"} and _INPUT_SHA_RE.search(
+            haystack
+        ):
+            continue
+        if key in {"artifact", "url", "link"} and _INPUT_URL_RE.search(haystack):
+            continue
+        missing.append(field_name)
+    return tuple(missing)
 
 
 def neutralize_handoff_envelopes(text: str, handoff: Handoff) -> str:
@@ -554,12 +780,13 @@ def classify_sender(
     peer_bot_ids: set[str],
     allowed_humans: set[str],
     feed_bot_ids: set[str] | frozenset = frozenset(),
+    caller_bot_ids: set[str] | frozenset = frozenset(),
     allow_any_human: bool = True,
 ) -> str:
     """Classify the event sender by rule.
 
-    Returns one of "self" | "peer" | "feed" | "human" | "denied_human" |
-    "unknown_bot" | "system".
+    Returns one of "self" | "peer" | "external_bot" | "feed" | "human" |
+    "denied_human" | "unknown_bot" | "system".
     """
     subtype = event.get("subtype")
     # 1. Non-whitelisted subtype → system (ignore message_changed, channel_join, etc.)
@@ -577,9 +804,13 @@ def classify_sender(
     if bot_id == self_bot_id or user == self_user_id:
         return "self"
 
-    # 3. Registered peer bot (peer wins over feed if id is in both sets)
+    # 3. Registered peer bot (peer wins over external/feed if id is in multiple sets)
     if bot_id is not None and bot_id in peer_bot_ids:
         return "peer"
+
+    # 3b. Explicitly allowlisted external caller bot (sandboxed activation)
+    if bot_id is not None and bot_id in caller_bot_ids:
+        return "external_bot"
 
     # 4. Trusted feed bot (read-only context; never activates)
     if bot_id is not None and bot_id in feed_bot_ids:
@@ -607,11 +838,13 @@ def filter_context_messages(
     peer_bot_ids: set[str],
     allowed_humans: set[str],
     feed_bot_ids: set[str] | frozenset = frozenset(),
+    caller_bot_ids: set[str] | frozenset = frozenset(),
     allow_any_human: bool = True,
 ) -> list[dict]:
     """Filter context while separating command authority from information.
 
     Self, peer, allowed-human, and feed messages retain their existing form.
+    External caller bots are tagged ``[external_agent]`` on continuation lines.
     Denied humans are preserved only as explicitly tagged ``[guest]`` context;
     every continuation line is tagged so it cannot forge another transcript
     source. Unknown bots and system events remain excluded.
@@ -625,10 +858,18 @@ def filter_context_messages(
             peer_bot_ids=peer_bot_ids,
             allowed_humans=allowed_humans,
             feed_bot_ids=feed_bot_ids,
+            caller_bot_ids=caller_bot_ids,
             allow_any_human=allow_any_human,
         )
         if sender in {"self", "peer", "human", "feed"}:
             kept.append(msg)
+        elif sender == "external_bot":
+            ext = dict(msg)
+            ext["_context_role"] = "external_agent"
+            ext["text"] = tag_continuation_lines(
+                str(msg.get("text") or ""), "[external_agent] "
+            )
+            kept.append(ext)
         elif sender == "denied_human":
             guest = dict(msg)
             guest["_context_role"] = "guest"

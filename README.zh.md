@@ -721,3 +721,19 @@ agents:
 repository/workspace 变更会在 target 预检通过后热应用（busy 时 deferred）。
 修改 patrol interval/channel 后需重启。日志和 `/state` 会显示 active repo、
 pending config 与 patrol 状态。
+
+### 外部 Agent 调用网关（六边形架构：Slack / Google A2A / MCP）
+
+内核（`AgentRunner` + `SessionKey`）与传输层完全解耦，外部编排器、IDE 或第三方 Agent 可通过三种协议安全调用团队内的专职 Agent，共享同一套配额、并发控制、Worktree 隔离与 Magpie 提示缓存防抖：
+
+1. **Slack 外部协作 Bot（`trusted_caller_bots` + `HANDOFF` v2 / `HANDOFF_RESULT`）**
+   - 在 `agents.yaml` 配置 `trusted_caller_bots`（支持 `allowed_agents` 白名单与 `max_rounds_per_thread` 防死循环上限；人类发言自动重置计数）。
+   - 外部 Bot 指令自动包裹在 `<external_agent_request>` 隔离沙箱内，禁止执行 `!reset` 等运维命令。
+   - Agent 可配置 `required_inputs: [pr_url, head_sha]` 零 Token 前置契约校验；回复末尾自动追加列首 `HANDOFF_RESULT {...}` 结构化回执（含 `status`、`verdict`、`correlation_id`、`artifacts` 与路由指标）。
+2. **Google A2A 兼容 HTTP 网关（挂载于 Admin 端口，默认 `127.0.0.1:8766`）**
+   - `GET /.well-known/agent.json`（匿名发现 Agent Card 与各专职角色 `required_inputs`）与 `GET /v1/agents`。
+   - `POST /v1/tasks`（支持 `wait: true` 同步 200、`wait: false` 异步 202、`idempotency_key` 幂等去重、`conversation_id` 热缓存续接、`slack_mirror` 频道透明镜像，以及 HMAC-SHA256 `X-SlackAgentTeam-Signature` 签名 Webhook 回调）。
+   - `GET /v1/tasks/{task_id}`、`POST /v1/tasks/{task_id}/cancel` 与 `GET /v1/tasks/{task_id}/events`（实时 SSE 事件流）。
+   - 外部调用方使用独立受限凭证 `SLACK_AGENT_CALLER_TOKEN_<CALLER_ID>`（≥24 字符，配合 `external_callers` ACL），绝不授予 `/reload`、`/stop` 等控制面权限，且启动时自动从子进程环境变量中擦除。
+3. **MCP Server（Streamable HTTP `POST /mcp` 与 `--mcp-stdio`）**
+   - 原生支持 JSON-RPC 2.0 MCP（`2024-11-05` / `2025-03-26`），暴露 `list_team_agents`、`delegate_task`、`get_task_result`、`cancel_task` 四个标准工具，可直接接入 Claude Code、Cursor 或任意 MCP Host。

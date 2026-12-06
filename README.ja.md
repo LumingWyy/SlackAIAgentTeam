@@ -658,3 +658,16 @@ agents:
 repository/workspace は target preflight 成功後に hot 適用（busy なら deferred）
 します。patrol interval/channel の変更後は再起動してください。active repo、
 pending config、patrol 状態は log と `/state` で確認できます。
+
+### 外部 Agent 連携ゲートウェイ（ヘキサゴナル設計：Slack / Google A2A / MCP）
+
+実行コア（`AgentRunner` + `SessionKey`）はトランスポート層から分離されており、外部オーケストレーターや IDE・他社 Agent から 3 つのプロトコル経由で安全に専門 Agent を呼び出せます（クォータ・同時実行制御・Worktree 分離・Magpie キャッシュ保護を共有）：
+
+1. **Slack 外部連携 Bot（`trusted_caller_bots` + `HANDOFF` v2 / `HANDOFF_RESULT`）**
+   - `agents.yaml` の `trusted_caller_bots` で `allowed_agents` と `max_rounds_per_thread` 上限を設定（人間の発言でリセット）。
+   - 外部 Bot の指示は `<external_agent_request>` 境界で隔離され、`!` 運用コマンドは拒否されます。`required_inputs` によるゼロトークン事前検証と、応答末尾の `HANDOFF_RESULT {...}` 自動付与に対応します。
+2. **Google A2A 互換 HTTP ゲートウェイ（既定 `127.0.0.1:8766`）**
+   - `GET /.well-known/agent.json`、`GET /v1/agents`、`POST /v1/tasks`（同期 `200` / 非同期 `202`、`idempotency_key` 冪等制御、`conversation_id` キャッシュ継続、`slack_mirror`、HMAC-SHA256 署名 Webhook）、`GET /v1/tasks/{task_id}/events`（SSE）を提供。
+   - `SLACK_AGENT_CALLER_TOKEN_<CALLER_ID>` と `external_callers` ACL により、`/reload` 等の管理権限を与えずに呼び出し範囲を制限します。
+3. **MCP サーバー（`POST /mcp` および `python multi_app.py --mcp-stdio`）**
+   - JSON-RPC 2.0 MCP（`2024-11-05` / `2025-03-26`）で `list_team_agents`・`delegate_task`・`get_task_result`・`cancel_task` を公開します。

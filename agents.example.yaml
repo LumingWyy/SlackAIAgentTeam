@@ -43,6 +43,20 @@ defaults:
   #     medium: {effort: medium}
   #     hard: {effort: high}
   #     extreme: {effort: xhigh}
+
+# External Slack caller bots allowed to delegate tasks to specific specialists
+# (subject to per-thread round cap + <external_agent_request> prompt sandboxing):
+# trusted_caller_bots:
+#   B0123456789:
+#     allowed_agents: [dev, reviewer, qa]
+#     max_rounds_per_thread: 4
+
+# Scoped HTTP A2A (/v1/tasks) & MCP (/mcp) callers paired with env secrets
+# SLACK_AGENT_CALLER_TOKEN_<CALLER_ID> (>=24 printable chars; zero operator reload rights):
+# external_callers:
+#   orchestrator:
+#     allowed_agents: [dev, reviewer, qa, pm]
+#     description: External multi-agent orchestrator or Cursor/Claude MCP client
 agents:
 - name: dev
   workspace: ~/workspace/agent-sandbox-dev

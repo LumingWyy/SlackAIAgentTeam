@@ -13,6 +13,7 @@ import yaml
 
 from control_auth import require_slack_human_id
 from multi_core import (
+    CallerBotPolicy,
     ProjectPolicy,
     canonical_github_repo,
     default_slack_token_env_names,
@@ -25,6 +26,7 @@ from slack_agent_team.config.models import (
     GlobalConfig,
     LogicalAgentConfig,
 )
+from slack_agent_team.gateway.auth import ExternalCallerPolicy
 from slack_agent_team.runtime.adaptive_router import (
     merge_auto_routing_tiers,
     normalize_auto_routing_tiers,
@@ -491,6 +493,99 @@ def parse_global_config(raw: dict[str, Any]) -> GlobalConfig:
             if s:
                 trusted_feed_bots.add(s)
 
+    trusted_caller_bots: dict[str, CallerBotPolicy] = {}
+    raw_caller_bots = raw.get("trusted_caller_bots")
+    if raw_caller_bots is not None:
+        if isinstance(raw_caller_bots, dict):
+            caller_bot_items: list[tuple[str, dict[str, Any]]] = [
+                (str(bid).strip(), body if isinstance(body, dict) else {})
+                for bid, body in raw_caller_bots.items()
+            ]
+            for bid, body in raw_caller_bots.items():
+                if body is not None and not isinstance(body, dict):
+                    raise RuntimeError(
+                        f"trusted_caller_bots.{bid} must be a mapping"
+                    )
+        elif isinstance(raw_caller_bots, list):
+            caller_bot_items = []
+            for item in raw_caller_bots:
+                if isinstance(item, str):
+                    caller_bot_items.append((item.strip(), {}))
+                elif isinstance(item, dict):
+                    caller_bot_items.append(
+                        (str(item.get("bot_id") or item.get("id") or "").strip(), item)
+                    )
+                else:
+                    raise RuntimeError(
+                        "each trusted_caller_bots entry must be a bot_id string or mapping"
+                    )
+        else:
+            raise RuntimeError("trusted_caller_bots must be a mapping or list")
+        for bot_id, body in caller_bot_items:
+            if not re.fullmatch(r"B[A-Z0-9]+", bot_id):
+                raise RuntimeError(
+                    f"trusted_caller_bots has invalid Slack bot_id: {bot_id!r}"
+                )
+            if bot_id in trusted_caller_bots:
+                raise RuntimeError(
+                    f"duplicate trusted_caller_bots bot_id: {bot_id}"
+                )
+            allowed = _string_set(
+                body.get("allowed_agents"),
+                field_name=f"trusted_caller_bots.{bot_id}.allowed_agents",
+            )
+            rounds_raw = body.get("max_rounds_per_thread", 2)
+            if isinstance(rounds_raw, bool) or not isinstance(rounds_raw, int) or rounds_raw < 1:
+                raise RuntimeError(
+                    f"trusted_caller_bots.{bot_id}.max_rounds_per_thread must be an integer >= 1"
+                )
+            trusted_caller_bots[bot_id] = CallerBotPolicy(
+                bot_id=bot_id,
+                allowed_agents=allowed,
+                max_rounds_per_thread=rounds_raw,
+            )
+
+    external_callers: dict[str, ExternalCallerPolicy] = {}
+    raw_ext_callers = raw.get("external_callers")
+    if raw_ext_callers is not None:
+        if isinstance(raw_ext_callers, dict):
+            ext_items: list[tuple[str, dict[str, Any]]] = []
+            for cid, body in raw_ext_callers.items():
+                if body is not None and not isinstance(body, dict):
+                    raise RuntimeError(
+                        f"external_callers.{cid} must be a mapping"
+                    )
+                ext_items.append((str(cid).strip(), body or {}))
+        elif isinstance(raw_ext_callers, list):
+            ext_items = []
+            for item in raw_ext_callers:
+                if not isinstance(item, dict):
+                    raise RuntimeError(
+                        "each external_callers entry must be a mapping"
+                    )
+                ext_items.append(
+                    (str(item.get("caller_id") or item.get("id") or "").strip(), item)
+                )
+        else:
+            raise RuntimeError("external_callers must be a mapping or list")
+        for raw_cid, body in ext_items:
+            cid = raw_cid.lower()
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", cid):
+                raise RuntimeError(
+                    f"external_callers has invalid caller_id: {raw_cid!r}"
+                )
+            if cid in external_callers:
+                raise RuntimeError(f"duplicate external_callers id: {cid}")
+            allowed = _string_set(
+                body.get("allowed_agents"),
+                field_name=f"external_callers.{cid}.allowed_agents",
+            )
+            external_callers[cid] = ExternalCallerPolicy(
+                caller_id=cid,
+                allowed_agents=allowed,
+                description=str(body.get("description") or "").strip(),
+            )
+
     node_cfg = raw.get("node") or {}
     if not isinstance(node_cfg, dict):
         raise RuntimeError("node must be a mapping")
@@ -556,6 +651,8 @@ def parse_global_config(raw: dict[str, Any]) -> GlobalConfig:
         github_repo=github_repo,
         patrol_channel=patrol_channel,
         trusted_feed_bots=trusted_feed_bots,
+        trusted_caller_bots=trusted_caller_bots,
+        external_callers=external_callers,
         node_id=node_id,
         node_max_concurrency=node_max_concurrency,
         node_max_queue=node_max_queue,
@@ -868,6 +965,27 @@ def parse_agent_fields(
             f"agent {name}: codex_sandbox must be read-only / workspace-write / "
             f"danger-full-access (got: {codex_sandbox})"
         )
+    raw_required_inputs = (
+        entry.get("required_inputs")
+        if "required_inputs" in entry
+        else defaults.get("required_inputs", [])
+    )
+    if raw_required_inputs is None:
+        raw_required_inputs = []
+    if not isinstance(raw_required_inputs, list):
+        raise RuntimeError(
+            f"agent {name}: required_inputs must be a list of field names"
+        )
+    required_inputs: list[str] = []
+    for req_field in raw_required_inputs:
+        fname = str(req_field or "").strip()
+        if not fname or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", fname):
+            raise RuntimeError(
+                f"agent {name}: invalid required_inputs field {req_field!r}"
+            )
+        if fname not in required_inputs:
+            required_inputs.append(fname)
+
     persona = str(entry.get("persona") or "").strip()
     card = str(entry.get("card") or "").strip()
     _warn_card_length(name, card)
@@ -917,6 +1035,7 @@ def parse_agent_fields(
         "auto_routing": auto_routing,
         "auto_routing_cache_policy": auto_routing_cache_policy,
         "auto_routing_tiers": auto_routing_tiers,
+        "required_inputs": tuple(required_inputs),
         "skills": skills,
         "owner": owner_user_id,
         "owner_user_id": owner_user_id,
@@ -1156,6 +1275,20 @@ def parse_credential_free_config(
         if unknown:
             raise RuntimeError(
                 f"project {policy.project_id} references unknown agents: "
+                + ", ".join(sorted(unknown))
+            )
+    for bot_id, bot_policy in global_config.trusted_caller_bots.items():
+        unknown = set(bot_policy.allowed_agents) - logical_names
+        if unknown:
+            raise RuntimeError(
+                f"trusted_caller_bots.{bot_id} references unknown agents: "
+                + ", ".join(sorted(unknown))
+            )
+    for cid, ext_policy in global_config.external_callers.items():
+        unknown = set(ext_policy.allowed_agents) - logical_names
+        if unknown:
+            raise RuntimeError(
+                f"external_callers.{cid} references unknown agents: "
                 + ", ".join(sorted(unknown))
             )
 

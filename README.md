@@ -765,3 +765,17 @@ agents:
 Repository/workspace changes are hot-applied only after target preflight (or
 deferred until idle). Restart after changing patrol interval/channel. Logs and
 `/state` show active repository, pending config, and patrol state.
+
+### External Agent Gateway (Hexagonal Architecture: Slack, Google A2A & MCP)
+
+The execution core (`AgentRunner` + `SessionKey`) is transport-independent, allowing external orchestrators, IDEs, and third-party agents to invoke specialists through three protocols while sharing owner quotas, node concurrency limits, thread worktrees, and Magpie prompt-cache hysteresis:
+
+1. **Slack External Caller Bots (`trusted_caller_bots` + `HANDOFF` v2 / `HANDOFF_RESULT`)**
+   - Declare `trusted_caller_bots` in `agents.yaml` with `allowed_agents` ACLs and `max_rounds_per_thread` caps (reset when an authorized human speaks).
+   - External bot instructions are isolated inside `<external_agent_request>` boundaries and blocked from `!` operator commands.
+   - Agents can declare zero-token `required_inputs` preflight contracts (e.g. `[pr_url, head_sha]`), and replies automatically append a column-0 `HANDOFF_RESULT {...}` receipt (`status`, `verdict`, `correlation_id`, `artifacts`, `metrics`).
+2. **Google A2A-Compatible HTTP Gateway (served on `ADMIN_BIND:ADMIN_PORT`, default `127.0.0.1:8766`)**
+   - `GET /.well-known/agent.json` (anonymous Agent Card & skill schemas), `GET /v1/agents`, `POST /v1/tasks` (`wait=true` sync `200` / `wait=false` async `202`, `idempotency_key` deduplication, warm `conversation_id` continuation, optional `slack_mirror`, and HMAC-SHA256 `X-SlackAgentTeam-Signature` webhooks), `GET /v1/tasks/{task_id}`, `POST /v1/tasks/{task_id}/cancel`, and `GET /v1/tasks/{task_id}/events` (live SSE stream).
+   - Authenticated via scoped `SLACK_AGENT_CALLER_TOKEN_<CALLER_ID>` secrets (`>=24` printable chars) paired with `external_callers` ACLs — isolated from `/reload` and `/state` operator endpoints and scrubbed from child environments at startup.
+3. **MCP Server (`POST /mcp` Streamable HTTP & `python multi_app.py --mcp-stdio`)**
+   - Exposes `list_team_agents`, `delegate_task`, `get_task_result`, and `cancel_task` over JSON-RPC 2.0 MCP (`2024-11-05` / `2025-03-26`) for Claude Code, Cursor, and external MCP hosts.

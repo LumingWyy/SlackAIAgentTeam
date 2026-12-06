@@ -1,8 +1,13 @@
-"""Local HTTP control-plane API (extracted from multi_app.py).
+"""Local HTTP control-plane & external agent gateway API.
 
-Exposes ``/healthz``, ``/state``, ``/reload``, worktree management, and
-per-agent runtime/model/effort/language/stop/resume endpoints under
-constant-time Bearer authentication and strict HTTP security headers.
+Exposes:
+- Control-plane endpoints (``/healthz``, ``/state``, ``/reload``, worktrees,
+  and per-agent runtime/model/effort/auto-routing/stop/resume) under
+  ``ControlAuthenticator``.
+- Google A2A HTTP endpoints (``/.well-known/agent.json``, ``/v1/agents``,
+  ``/v1/tasks``, ``/v1/tasks/{task_id}/events``) and Streamable HTTP MCP
+  (``POST /mcp``) under scoped ``GatewayAuthenticator`` so external caller
+  tokens can delegate tasks without gaining operator/reload privileges.
 """
 
 from __future__ import annotations
@@ -16,7 +21,14 @@ from typing import Any
 import yaml
 
 from control_auth import ControlAuthenticator, ControlPrincipal
+from slack_agent_team.gateway.auth import CallerPrincipal, GatewayAuthenticator
+from slack_agent_team.gateway.router import TaskGateway
 from slack_agent_team.oar.orientation import probe_all_runtimes_orientation
+from slack_agent_team.transports.a2a_http import register_a2a_routes
+from slack_agent_team.transports.mcp_server import (
+    McpServerDispatcher,
+    register_mcp_http_routes,
+)
 from worktree_manager import WorktreeError, WorktreeManager
 
 logger = logging.getLogger("multi_app")
@@ -49,6 +61,8 @@ def build_admin_app(
     config_path: str = "agents.yaml",
     *,
     authenticator: ControlAuthenticator | None = None,
+    gateway_authenticator: GatewayAuthenticator | None = None,
+    gateway: TaskGateway | None = None,
     reload_fn: Callable[[str, list[Any], Any], dict[str, Any]] | None = None,
     merge_pending_fn: Callable[[dict[str, Any], dict[str, Any] | None], None]
     | None = None,
@@ -57,8 +71,17 @@ def build_admin_app(
 
     by_name = {a.name: a for a in agents}
     control_auth = authenticator or build_control_authenticator(agents, gcfg)
+    gw_auth = gateway_authenticator or GatewayAuthenticator.from_environment(
+        control_auth,
+        caller_policies=getattr(gcfg, "external_callers", None) or {},
+    )
+    task_gateway = gateway or TaskGateway(agents)
+    mcp_dispatcher = McpServerDispatcher(task_gateway)
     principal_key = aio_web.RequestKey(
         "control_principal", ControlPrincipal
+    )
+    caller_principal_key = aio_web.RequestKey(
+        "caller_principal", CallerPrincipal
     )
     transcript_store = agents[0].transcript_store if agents else None
     worktree_managers: list[WorktreeManager] = []
@@ -77,6 +100,8 @@ def build_admin_app(
         def harden(
             response: aio_web.StreamResponse,
         ) -> aio_web.StreamResponse:
+            if response.prepared:
+                return response
             response.headers["Cache-Control"] = "no-store"
             response.headers["Referrer-Policy"] = "no-referrer"
             response.headers["X-Content-Type-Options"] = "nosniff"
@@ -105,7 +130,35 @@ def build_admin_app(
     async def authenticate_control_request(
         request: aio_web.Request, handler: Any
     ) -> aio_web.StreamResponse:
-        if request.path == "/healthz":
+        if request.path in {"/healthz", "/.well-known/agent.json"}:
+            return await handler(request)
+        if (
+            request.path in {"/v1/agents", "/v1/tasks", "/mcp"}
+            or request.path.startswith("/v1/tasks/")
+        ):
+            caller_actor = gw_auth.authenticate(
+                request.headers.get("Authorization")
+            )
+            if caller_actor is None:
+                if request.path == "/mcp":
+                    return aio_web.json_response(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32001,
+                                "message": "Authentication required",
+                            },
+                        },
+                        status=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                return aio_web.json_response(
+                    {"ok": False, "error": "authentication required"},
+                    status=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            request[caller_principal_key] = caller_actor
             return await handler(request)
         actor = control_auth.authenticate(
             request.headers.get("Authorization")
@@ -199,6 +252,15 @@ def build_admin_app(
                 ),
                 "owner_usage": owner_usage,
                 "worktrees": worktrees,
+                "gateway": {
+                    "retained_tasks": len(task_gateway._tasks),
+                    "trusted_caller_bots": sorted(
+                        getattr(gcfg, "trusted_caller_bots", None) or {}
+                    ),
+                    "external_callers": sorted(
+                        getattr(gcfg, "external_callers", None) or {}
+                    ),
+                },
                 "agents": [a.status_snapshot() for a in visible_agents],
             }
         )
@@ -506,6 +568,7 @@ def build_admin_app(
             return aio_web.json_response(
                 {"ok": False, "error": f"invalid agents.yaml: {exc}"}
             )
+        gw_auth.update_policies(getattr(gcfg, "external_callers", None))
         for agent in agents:
             result = await agent.consume_pending_config()
             if merge_pending_fn is not None:
@@ -536,5 +599,17 @@ def build_admin_app(
     app.router.add_post("/agents/{name}/effort", h_set_effort)
     app.router.add_post(
         "/agents/{name}/auto_routing", h_set_auto_routing
+    )
+    register_a2a_routes(
+        app,
+        task_gateway,
+        gw_auth,
+        caller_principal_key=caller_principal_key,
+    )
+    register_mcp_http_routes(
+        app,
+        mcp_dispatcher,
+        gw_auth,
+        caller_principal_key=caller_principal_key,
     )
     return app
