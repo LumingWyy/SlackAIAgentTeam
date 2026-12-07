@@ -1210,15 +1210,31 @@ async def h_save_gateway_config(request: web.Request) -> web.Response:
             raw, env_after, visible_agent_names=None
         )
 
+    reload_res = await _admin_reload()
+    ct_info = (
+        reload_res.get("caller_tokens")
+        if isinstance(reload_res, dict)
+        else None
+    )
+    caller_tokens_reloaded = bool(
+        env_updates
+        and isinstance(reload_res, dict)
+        and reload_res.get("ok")
+        and isinstance(ct_info, dict)
+        and ct_info.get("reloaded") is True
+    )
     return web.json_response(
         {
             "ok": True,
             "external_callers": ext_state,
             "trusted_caller_bots": bots_state,
             "generated_tokens": generated_tokens,
-            "token_restart_hint": bool(env_updates),
+            "caller_tokens_reloaded": caller_tokens_reloaded,
+            "token_restart_hint": bool(
+                env_updates and not caller_tokens_reloaded
+            ),
             **_gateway_client_hints(include_host_paths=True),
-            "reload": await _admin_reload(),
+            "reload": reload_res,
         }
     )
 

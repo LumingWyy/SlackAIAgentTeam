@@ -6,6 +6,8 @@ from slack_agent_team.gateway.auth import (
     CallerPrincipal,
     ExternalCallerPolicy,
     GatewayAuthenticator,
+    read_caller_env_entries,
+    resolve_caller_env_path,
     scrub_caller_token_envs,
 )
 from slack_agent_team.gateway.envelope import (

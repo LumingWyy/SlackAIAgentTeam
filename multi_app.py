@@ -237,6 +237,7 @@ from slack_agent_team.gateway import (
     GatewayAuthenticator,
     TaskEnvelope,
     TaskGateway,
+    resolve_caller_env_path,
     scrub_caller_token_envs,
 )
 from slack_agent_team.transports import (
@@ -7654,6 +7655,7 @@ def build_admin_app(
     gcfg: GlobalConfig,
     config_path: str = "agents.yaml",
     *,
+    env_path: str | None = None,
     authenticator: ControlAuthenticator | None = None,
     gateway_authenticator: GatewayAuthenticator | None = None,
     gateway: TaskGateway | None = None,
@@ -7662,6 +7664,7 @@ def build_admin_app(
         agents,
         gcfg,
         config_path=config_path,
+        env_path=env_path,
         authenticator=authenticator,
         gateway_authenticator=gateway_authenticator,
         gateway=gateway,
@@ -7675,6 +7678,7 @@ async def start_admin_server(
     gcfg: GlobalConfig,
     config_path: str = "agents.yaml",
     *,
+    env_path: str | None = None,
     authenticator: ControlAuthenticator | None = None,
     gateway_authenticator: GatewayAuthenticator | None = None,
     gateway: TaskGateway | None = None,
@@ -7689,6 +7693,7 @@ async def start_admin_server(
             agents,
             gcfg,
             config_path,
+            env_path=env_path,
             authenticator=authenticator,
             gateway_authenticator=gateway_authenticator,
             gateway=gateway,
@@ -8087,6 +8092,7 @@ async def main() -> None:
         control_auth,
         caller_policies=gcfg.external_callers,
         environ=os.environ,
+        env_path=resolve_caller_env_path(config_path),
     )
     removed_control_envs = control_auth.scrub_environment(os.environ)
     removed_caller_envs = scrub_caller_token_envs(os.environ)

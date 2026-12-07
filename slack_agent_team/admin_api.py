@@ -21,7 +21,11 @@ from typing import Any
 import yaml
 
 from control_auth import ControlAuthenticator, ControlPrincipal
-from slack_agent_team.gateway.auth import CallerPrincipal, GatewayAuthenticator
+from slack_agent_team.gateway.auth import (
+    CallerPrincipal,
+    GatewayAuthenticator,
+    resolve_caller_env_path,
+)
 from slack_agent_team.gateway.router import TaskGateway
 from slack_agent_team.oar.orientation import probe_all_runtimes_orientation
 from slack_agent_team.transports.a2a_http import register_a2a_routes
@@ -60,6 +64,7 @@ def build_admin_app(
     gcfg: Any,
     config_path: str = "agents.yaml",
     *,
+    env_path: str | None = None,
     authenticator: ControlAuthenticator | None = None,
     gateway_authenticator: GatewayAuthenticator | None = None,
     gateway: TaskGateway | None = None,
@@ -71,9 +76,11 @@ def build_admin_app(
 
     by_name = {a.name: a for a in agents}
     control_auth = authenticator or build_control_authenticator(agents, gcfg)
+    initial_env_path = resolve_caller_env_path(config_path, env_path)
     gw_auth = gateway_authenticator or GatewayAuthenticator.from_environment(
         control_auth,
         caller_policies=getattr(gcfg, "external_callers", None) or {},
+        env_path=initial_env_path,
     )
     task_gateway = gateway or TaskGateway(agents)
     mcp_dispatcher = McpServerDispatcher(task_gateway)
@@ -548,6 +555,14 @@ def build_admin_app(
             raise aio_web.HTTPInternalServerError(
                 text="reload handler is not configured"
             )
+        resolved_env_path = resolve_caller_env_path(config_path, env_path)
+        try:
+            gw_auth.preflight_env_reload(resolved_env_path)
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning("caller token reload rejected: %s", exc)
+            return aio_web.json_response(
+                {"ok": False, "error": f"invalid .env caller token: {exc}"}
+            )
         try:
             report = reload_fn(config_path, agents, gcfg)
         except (
@@ -563,7 +578,19 @@ def build_admin_app(
             return aio_web.json_response(
                 {"ok": False, "error": f"invalid agents.yaml: {exc}"}
             )
-        gw_auth.update_policies(getattr(gcfg, "external_callers", None))
+        caller_tok_report = gw_auth.reload_from_env_file(
+            resolved_env_path,
+            caller_policies=getattr(gcfg, "external_callers", None),
+        )
+        report["caller_tokens"] = caller_tok_report
+        if (
+            caller_tok_report.get("added")
+            or caller_tok_report.get("updated")
+            or caller_tok_report.get("removed")
+        ):
+            g_changed = report.setdefault("global_changed", [])
+            if isinstance(g_changed, list) and "caller_tokens" not in g_changed:
+                g_changed.append("caller_tokens")
         for agent in agents:
             result = await agent.consume_pending_config()
             if merge_pending_fn is not None:

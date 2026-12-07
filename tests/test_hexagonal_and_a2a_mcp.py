@@ -1220,3 +1220,232 @@ def test_admin_state_aggregates_a2a_mcp_and_slack_bot_gateway_metrics(
             assert len(gw["tasks"]) == 4
 
     asyncio.run(_run())
+
+
+def test_reload_hot_loads_rotates_and_revokes_dotenv_caller_tokens_without_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /reload reloads SLACK_AGENT_CALLER_TOKEN_* from .env atomically without restart."""
+    import os
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def _run() -> None:
+        roster = _make_roster()
+        dev = _make_agent(
+            tmp_path, "dev", user_id="U01DEV", bot_id="B01DEV", roster=roster
+        )
+        reviewer = _make_agent(
+            tmp_path,
+            "reviewer",
+            user_id="U01REV",
+            bot_id="B01REV",
+            roster=roster,
+        )
+
+        async def fast_claude(
+            prompt: str,
+            thread_key: str,
+            gen: tuple[int, int],
+            **_kwargs: Any,
+        ) -> str:
+            del prompt, gen
+            dev.sessions[thread_key] = "dev-hot-tok"
+            dev.thread_stats[thread_key] = {"input_tokens": 90, "num_turns": 1}
+            return "Executed via hot-reloaded token."
+
+        monkeypatch.setattr(dev, "_run_claude", fast_claude)
+
+        cfg_file = tmp_path / "agents.yaml"
+        env_file = tmp_path / ".env"
+        admin_val = "adm_" + ("z" * 34)
+        orch_v1 = "orch1_" + ("a" * 26)
+        orch_v2 = "orch2_" + ("b" * 26)
+        docker_val = "dock_" + ("d" * 27)
+        cursor_val = "curs_" + ("c" * 27)
+
+        cfg_file.write_text(
+            f"""
+access:
+  admins: [U01OWNER]
+external_callers:
+  orch:
+    allowed_agents: [reviewer]
+  docker_ci:
+    allowed_agents: [dev, reviewer]
+agents:
+  - name: dev
+    workspace: {dev.cfg.workspace}
+    owner: U01OWNER
+    persona: You are dev.
+  - name: reviewer
+    workspace: {reviewer.cfg.workspace}
+    owner: U01OWNER
+    persona: You are reviewer.
+""".strip()
+            + "\n",
+            encoding="utf-8",
+        )
+        env_file.write_text(
+            f"SLACK_AGENT_CALLER_TOKEN_ORCH={orch_v1}\n",
+            encoding="utf-8",
+        )
+
+        startup_env = {
+            "SLACK_AGENT_CONTROL_TOKEN_U01OWNER": admin_val,
+            "SLACK_AGENT_CALLER_TOKEN_ORCH": orch_v1,
+            "SLACK_AGENT_CALLER_TOKEN_DOCKER_CI": docker_val,
+        }
+        gcfg = GlobalConfig(
+            max_agent_rounds=8,
+            github_repo=None,
+            patrol_channel=None,
+            admin_user_ids=frozenset({"U01OWNER"}),
+            control_auth_required=True,
+            external_callers={
+                "orch": ExternalCallerPolicy(
+                    caller_id="orch",
+                    allowed_agents=frozenset({"reviewer"}),
+                ),
+                "docker_ci": ExternalCallerPolicy(
+                    caller_id="docker_ci",
+                    allowed_agents=frozenset({"dev", "reviewer"}),
+                ),
+            },
+        )
+        ctrl_auth = ControlAuthenticator.from_environment(
+            owner_user_ids={"U01OWNER"},
+            admin_user_ids={"U01OWNER"},
+            required=True,
+            environ=startup_env,
+        )
+        gw_auth = GatewayAuthenticator.from_environment(
+            ctrl_auth,
+            caller_policies=gcfg.external_callers,
+            environ=startup_env,
+            env_path=env_file,
+        )
+        app = build_admin_app(
+            [dev, reviewer],
+            gcfg,
+            config_path=str(cfg_file),
+            env_path=str(env_file),
+            authenticator=ctrl_auth,
+            gateway_authenticator=gw_auth,
+        )
+
+        def auth_hdr(secret: str) -> dict[str, str]:
+            scheme = "Bearer"
+            return {"Authorization": f"{scheme} {secret}"}
+
+        async with TestClient(TestServer(app)) as client:
+            # 1. Before reload: cursor_val does not exist yet -> 401
+            pre_cursor = await client.get("/v1/agents", headers=auth_hdr(cursor_val))
+            assert pre_cursor.status == 401
+
+            # 2. Add cursor_ide token, rotate orch token in .env & add cursor_ide ACL in agents.yaml
+            cfg_file.write_text(
+                f"""
+access:
+  admins: [U01OWNER]
+external_callers:
+  orch:
+    allowed_agents: [reviewer]
+  docker_ci:
+    allowed_agents: [dev, reviewer]
+  cursor_ide:
+    allowed_agents: [dev]
+agents:
+  - name: dev
+    workspace: {dev.cfg.workspace}
+    owner: U01OWNER
+    persona: You are dev.
+  - name: reviewer
+    workspace: {reviewer.cfg.workspace}
+    owner: U01OWNER
+    persona: You are reviewer.
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+            env_file.write_text(
+                f"SLACK_AGENT_CALLER_TOKEN_ORCH={orch_v2}\n"
+                f'SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE="{cursor_val}"\n',
+                encoding="utf-8",
+            )
+
+            rel1 = await (
+                await client.post("/reload", headers=auth_hdr(admin_val))
+            ).json()
+            assert rel1["ok"] is True
+            assert "caller_tokens" in rel1["global_changed"]
+            assert rel1["caller_tokens"] == {
+                "reloaded": True,
+                "active_callers": ["cursor_ide", "docker_ci", "orch"],
+                "added": ["cursor_ide"],
+                "updated": ["orch"],
+                "removed": [],
+            }
+            # No caller tokens leaked into process os.environ
+            assert not any(
+                k.startswith("SLACK_AGENT_CALLER_TOKEN_") for k in os.environ
+            )
+
+            # 3. Newly added cursor_ide token works immediately across A2A & MCP without restart!
+            ag_resp = await client.get("/v1/agents", headers=auth_hdr(cursor_val))
+            assert ag_resp.status == 200
+            ag_json = await ag_resp.json()
+            assert ag_json["caller_id"] == "cursor_ide"
+            assert [a["name"] for a in ag_json["agents"]] == ["dev"]
+
+            task_resp = await client.post(
+                "/v1/tasks",
+                headers=auth_hdr(cursor_val),
+                json={"target_agent": "dev", "goal": "Verify hot-reloaded token"},
+            )
+            assert task_resp.status == 200
+
+            mcp_resp = await client.post(
+                "/mcp",
+                headers=auth_hdr(cursor_val),
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "list_team_agents", "arguments": {}},
+                },
+            )
+            assert mcp_resp.status == 200
+
+            # Old orch_v1 rejected; rotated orch_v2 & baseline docker_ci accepted
+            assert (await client.get("/v1/agents", headers=auth_hdr(orch_v1))).status == 401
+            assert (await client.get("/v1/agents", headers=auth_hdr(orch_v2))).status == 200
+            assert (await client.get("/v1/agents", headers=auth_hdr(docker_val))).status == 200
+
+            # 4. Malformed .env token rejected atomically without breaking live tokens
+            env_file.write_text(
+                f"SLACK_AGENT_CALLER_TOKEN_ORCH={orch_v2}\n"
+                f"SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE={cursor_val}\n"
+                "SLACK_AGENT_CALLER_TOKEN_BROKEN=too_short\n",
+                encoding="utf-8",
+            )
+            bad_rel = await (
+                await client.post("/reload", headers=auth_hdr(admin_val))
+            ).json()
+            assert bad_rel["ok"] is False
+            assert "invalid .env caller token" in bad_rel["error"]
+            assert (await client.get("/v1/agents", headers=auth_hdr(cursor_val))).status == 200
+
+            # 5. Removing cursor_ide from .env revokes it immediately on reload
+            env_file.write_text(
+                f"SLACK_AGENT_CALLER_TOKEN_ORCH={orch_v2}\n",
+                encoding="utf-8",
+            )
+            rel2 = await (
+                await client.post("/reload", headers=auth_hdr(admin_val))
+            ).json()
+            assert rel2["ok"] is True
+            assert rel2["caller_tokens"]["removed"] == ["cursor_ide"]
+            assert (await client.get("/v1/agents", headers=auth_hdr(cursor_val))).status == 401
+            assert (await client.get("/v1/agents", headers=auth_hdr(docker_val))).status == 200
+
+    asyncio.run(_run())

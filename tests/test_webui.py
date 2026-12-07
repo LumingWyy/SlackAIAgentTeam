@@ -3083,3 +3083,65 @@ def test_gateway_client_snippet_export_buttons_i18n_and_state_hints(
     assert hints_admin["gateway_base_url"] == "http://127.0.0.1:9876"
     assert hints_admin["mcp_stdio"]["cwd"] == str(webui.BASE_DIR)
     assert "--mcp-stdio" in hints_admin["mcp_stdio"]["args"]
+    assert webui.INDEX_HTML.count("'acl.tokreloaded':") >= 3
+
+
+def test_webui_gateway_config_reports_live_caller_token_hot_reload(
+    tmp_path, monkeypatch
+):
+    """When upstream /reload reports caller_tokens.reloaded=True, WebUI marks caller_tokens_reloaded=True and token_restart_hint=False."""
+    import asyncio as _asyncio
+
+    target = tmp_path / "agents.yaml"
+    env_file = tmp_path / ".env"
+    target.write_text(
+        "agents:\n  - name: dev\n    persona: dev\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(webui, "AGENTS_YAML", target)
+    monkeypatch.setattr(webui, "ENV_FILE", env_file)
+
+    async def h_up_reload(_req):
+        return webui.web.json_response(
+            {
+                "ok": True,
+                "caller_tokens": {
+                    "reloaded": True,
+                    "active_callers": ["cursor_ide"],
+                    "added": ["cursor_ide"],
+                    "updated": [],
+                    "removed": [],
+                },
+            }
+        )
+
+    async def scenario():
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        upstream = web.Application()
+        upstream.router.add_post("/reload", h_up_reload)
+        async with TestServer(upstream) as srv:
+            monkeypatch.setattr(webui, "ADMIN_BASE", str(srv.make_url("")))
+            async with TestClient(TestServer(webui.make_app())) as client:
+                resp = await (
+                    await client.post(
+                        "/api/gateway-config",
+                        json={
+                            "external_callers": [
+                                {
+                                    "caller_id": "cursor_ide",
+                                    "allowed_agents": ["dev"],
+                                    "generate_token": True,
+                                }
+                            ]
+                        },
+                    )
+                ).json()
+                return resp
+
+    out = _asyncio.run(scenario())
+    assert out["ok"] is True
+    assert out["caller_tokens_reloaded"] is True
+    assert out["token_restart_hint"] is False
+    assert out["generated_tokens"]["cursor_ide"].startswith("sat_")
