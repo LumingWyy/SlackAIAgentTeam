@@ -13,7 +13,7 @@
 | ファイル | 役割 |
 |----------|------|
 | `multi_app.py` | マルチ agent 入口：Socket Mode 配線とオーケストレーション |
-| `slack_agent_team/` | モジュラーコアパッケージ（Raft & OAR 参照）：`contracts`、`config`（`OpenTeamFormat v1alpha1` 入出力対応）、`runtime`（クォータ・同時実行制御・ドライバ登録・プロンプト）、`oar`（`SessionKernel` 単調レコードストリーム・サブエージェント帰属・保持前リダクション・型付き制御結果・`observe` 純粋畳み込み・`/runtimes` プローブ）、`memory`（永続 `MEMORY.md` と Constructed Wake Context）、`coordination`（`SeenFrontier`・`HeldDraftStore`・永続 `REMINDER`・ライフサイクル reducer）、`admin_api`、`webui_assets` |
+| `slack_agent_team/` | モジュラーコアパッケージ（ヘキサゴナル設計 + Raft + OAR）：`engine`（`AgentRunner`・トランスポート非依存 `SessionKey`）、`gateway`（`TaskGateway`・スコープ付き `GatewayAuthenticator`）、`transports`（`slack_adapter`・Google A2A `a2a_http`・JSON-RPC `mcp_server`）、`contracts`、`config`（`OpenTeamFormat v1alpha1` 入出力対応）、`runtime`（クォータ・同時実行制御・ドライバ登録・プロンプト）、`oar`（`SessionKernel` 単調レコードストリーム・サブエージェント帰属・保持前リダクション・型付き制御結果・`observe` 純粋畳み込み・`/runtimes` プローブ）、`memory`（永続 `MEMORY.md` と Constructed Wake Context）、`coordination`（`SeenFrontier`・`HeldDraftStore`・永続 `REMINDER`・ライフサイクル reducer）、`admin_api`、`webui_assets` |
 | `multi_core.py` | 純粋ロジック層（slack/claude パッケージ非依存） |
 | `state_store.py` | SQLite スレッド状態永続化（セッション/要約が再起動をまたいで残る） |
 | `issue_claim.py` | ホスト側の GitHub issue claim ツール（v2 lease: `claim` / `renew` / `release` / `verify`） |
@@ -205,9 +205,9 @@ make webui        # → http://127.0.0.1:8765
 チャンネルルール、タスク開始、構造化 `HANDOFF`、dev/reviewer/planner persona
 をコピーできます。手順 02 では、新しく作った agent を Slack に加える流れ（新しいエージェント → Slack App の作成とインストール → App-Level Token → token の貼り付け → multi_app 再起動 → プロジェクトチャンネルで `/invite @名前` → @ でテスト）と、候補に出ない・反応しないときの確認点を示します。静的ガイドを読むだけなら control Bearer は不要です。コントロールトークンは、サーバーが 401 を返したときだけ画面上部の入力欄で求められます（コントロール認証のない単一ノードでは表示されません）。
 
-**監視**タブ：稼働中 multi_app の管理 API から状態・モデル・予算・issue 一覧を表示。モデル / runtime / 返信言語 / reasoning effort のホットスワップ、セッション再起動、UI 言語（中/日/EN）。runtime 切替・セッション再起動・worktree 削除はブラウザのダイアログではなくカード内の確認バー（✓ で確定、✕ か Esc で取消）で行い、バーは自動更新後も残ります。5 秒ごとの自動更新では値が変わった数字だけが回転し、画面はちらつきません。
+**監視**タブ：稼働中 multi_app の管理 API から状態・モデル・予算・issue 一覧を表示。**外部ゲートウェイ（A2A · MCP · 外部 Bot）パネル**では、6 項目のリアルタイム KPI（A2A / MCP / Slack Bot 呼出数、実行中/完了、失敗/取消、契約拒否 + 権限拒否 + 冪等ヒット、平均所要時間と入力トークン）、ACL ポリシーバッジ、プロトコル/状態フィルタ、タスク履歴（Magpie ルーティングと `HANDOFF_RESULT` 要約付き）、および実行中外部タスクの 2 段階インライン確認キャンセル（`POST /api/live/gateway/tasks/{task_id}/cancel`、owner 単位で分離）を提供します。モデル / runtime / 返信言語 / reasoning effort のホットスワップ、セッション再起動、UI 言語（中/日/EN）。runtime 切替・セッション再起動・worktree 削除はブラウザのダイアログではなくカード内の確認バー（✓ で確定、✕ か Esc で取消）で行い、バーは自動更新後も残ります。5 秒ごとの自動更新では値が変わった数字だけが回転し、画面はちらつきません。
 
-**設定**タブ：agents.yaml / .env 編集（保存すると稼働中 multi_app へ自動反映；agent の追加/削除は再起動が必要）、Slack App セットアップウィザード（manifest 生成 → token 検証 → .env 保存）、persona 編集・agent 追加。ウィザードの「この manifest で Slack に作成」リンクは、manifest を事前入力した Slack の作成画面を開きます。各 agent カードの**ローカル workspace** で `workspace` と `github_repo` を変更でき、「確認」でディレクトリの有無・git リポジトリか・ブランチ・origin を調べ、origin がリポジトリと一致しない場合（GitHub 連携が無効になる）は警告して origin のリポジトリへワンクリックで切り替えられます。保存するとホットリロードされ、`github_repo` を空にすると既定を使います。ディレクトリは直接入力するほか、「選択…」でこのマシンのフォルダ選択ダイアログ（macOS、または zenity / kdialog のある Linux デスクトップ）を開くか、「参照」で画面内から順にたどって選べます（ホームディレクトリ内のみ、git リポジトリには印が付きます）。GitHub リポジトリも「選択…」から、このマシンの gh アカウントで見えるリポジトリを選べます（owner / 組織の切替、検索可）。確認でリポジトリが存在しないと分かった場合は「GitHub に作成」で作れます（既定は非公開、確認あり）。確認ではまずこのマシンに gh があり、ログイン済みかを調べ、未インストールならインストール先を、未ログインなら「認証」ページを案内し、リポジトリ不可と誤表示しません。Claude Code で `/slack-app-setup`（`.claude/skills/slack-app-setup`）を実行すると、Claude in Chrome 接続時に agent がブラウザで作成 → インストール → App-Level Token → チャンネル招待 → 再起動を進め、効果のある操作は毎回確認を求め、token には触れません（`xoxb-` / `xapp-` は自分でコンソールに貼り付けます）。
+**設定**タブ：agents.yaml / .env 編集（保存すると稼働中 multi_app へ自動反映；agent の追加/削除は再起動が必要）、Slack App セットアップウィザード（manifest 生成 → token 検証 → .env 保存）、persona 編集・agent 追加。各 agent カード（および新規追加フォーム）には **`required_inputs` 入力契約エディタ**（`pr_url` / `head_sha` / `issue_url` / `artifact` のワンクリック切替チップ付き、保存で即時ホットリロード）を備え、**外部呼出ホワイトリスト（`external_callers` / `trusted_caller_bots`）** カードでは呼出元 ID・許可 agent の選択・`.env`（`0600`）トークンの貼り付けや `sat_*` 自動生成・Slack `B...` Bot ID とスレッド上限回数（`1–50`）を GUI で管理できます。さらに **Cursor MCP JSON**（`.cursor/mcp.json` HTTP `/mcp`）・**Claude Desktop MCP JSON**（`claude_desktop_config.json` `--mcp-stdio`）・**Google A2A `curl` 呼出例**（対象 agent の `required_inputs` や直前に生成したトークンを自動補完）をワンクリックでコピー＆プレビューできます。ウィザードの「この manifest で Slack に作成」リンクは、manifest を事前入力した Slack の作成画面を開きます。各 agent カードの**ローカル workspace** で `workspace` と `github_repo` を変更でき、「確認」でディレクトリの有無・git リポジトリか・ブランチ・origin を調べ、origin がリポジトリと一致しない場合（GitHub 連携が無効になる）は警告して origin のリポジトリへワンクリックで切り替えられます。保存するとホットリロードされ、`github_repo` を空にすると既定を使います。ディレクトリは直接入力するほか、「選択…」でこのマシンのフォルダ選択ダイアログ（macOS、または zenity / kdialog のある Linux デスクトップ）を開くか、「参照」で画面内から順にたどって選べます（ホームディレクトリ内のみ、git リポジトリには印が付きます）。GitHub リポジトリも「選択…」から、このマシンの gh アカウントで見えるリポジトリを選べます（owner / 組織の切替、検索可）。確認でリポジトリが存在しないと分かった場合は「GitHub に作成」で作れます（既定は非公開、確認あり）。確認ではまずこのマシンに gh があり、ログイン済みかを調べ、未インストールならインストール先を、未ログインなら「認証」ページを案内し、リポジトリ不可と誤表示しません。Claude Code で `/slack-app-setup`（`.claude/skills/slack-app-setup`）を実行すると、Claude in Chrome 接続時に agent がブラウザで作成 → インストール → App-Level Token → チャンネル招待 → 再起動を進め、効果のある操作は毎回確認を求め、token には触れません（`xoxb-` / `xapp-` は自分でコンソールに貼り付けます）。
 
 **認証**タブ：agent が実際に動く環境（Docker 優先、なければ host）で
 Claude、Codex、GitHub のログインを検証します。各 owner は自分のアカウント
@@ -661,13 +661,136 @@ pending config、patrol 状態は log と `/state` で確認できます。
 
 ### 外部 Agent 連携ゲートウェイ（ヘキサゴナル設計：Slack / Google A2A / MCP）
 
-実行コア（`AgentRunner` + `SessionKey`）はトランスポート層から分離されており、外部オーケストレーターや IDE・他社 Agent から 3 つのプロトコル経由で安全に専門 Agent を呼び出せます（クォータ・同時実行制御・Worktree 分離・Magpie キャッシュ保護を共有）：
+実行コア（`AgentRunner` + `SessionKey`）はトランスポート層から完全に分離されており、外部オーケストレーターや IDE・他社 Agent から **Google A2A HTTP**・**MCP サーバー**・**Slack 外部連携 Bot** の 3 プロトコル経由で安全に専門 Agent を呼び出せます（Owner クォータ・同時実行制御・スレッド Worktree 分離・OAR `SessionKernel` 監査記録・Magpie キャッシュ保護をすべて共有します）。
 
-1. **Slack 外部連携 Bot（`trusted_caller_bots` + `HANDOFF` v2 / `HANDOFF_RESULT`）**
-   - `agents.yaml` の `trusted_caller_bots` で `allowed_agents` と `max_rounds_per_thread` 上限を設定（人間の発言でリセット）。
-   - 外部 Bot の指示は `<external_agent_request>` 境界で隔離され、`!` 運用コマンドは拒否されます。`required_inputs` によるゼロトークン事前検証と、応答末尾の `HANDOFF_RESULT {...}` 自動付与に対応します。
-2. **Google A2A 互換 HTTP ゲートウェイ（既定 `127.0.0.1:8766`）**
-   - `GET /.well-known/agent.json`、`GET /v1/agents`、`POST /v1/tasks`（同期 `200` / 非同期 `202`、`idempotency_key` 冪等制御、`conversation_id` キャッシュ継続、`slack_mirror`、HMAC-SHA256 署名 Webhook）、`GET /v1/tasks/{task_id}/events`（SSE）を提供。
-   - `SLACK_AGENT_CALLER_TOKEN_<CALLER_ID>` と `external_callers` ACL により、`/reload` 等の管理権限を与えずに呼び出し範囲を制限します。
-3. **MCP サーバー（`POST /mcp` および `python multi_app.py --mcp-stdio`）**
-   - JSON-RPC 2.0 MCP（`2024-11-05` / `2025-03-26`）で `list_team_agents`・`delegate_task`・`get_task_result`・`cancel_task` を公開します。
+#### 1. 宣言的設定（`agents.yaml` + `.env` または Web UI フォーム）
+
+Web UI の **「構成 → 外部呼出ホワイトリスト」** および各 Agent カードの **「入力契約 (`required_inputs`)」** から視覚的に設定できるほか、`agents.yaml` と `.env` に直接記述できます：
+
+```yaml
+# agents.yaml
+external_callers:
+  cursor_ide:
+    description: "Cursor IDE MCP / A2A クライアント"
+    allowed_agents: [dev, reviewer, qa]   # 未指定または [] で全ローカル agent を許可
+  github_ci:
+    description: "CI 自動レビューパイプライン"
+    allowed_agents: [reviewer]
+
+trusted_caller_bots:
+  B01EXTORCH:
+    allowed_agents: [dev, reviewer]
+    max_rounds_per_thread: 4              # 許可された人間の発言でカウントをリセット
+
+agents:
+  - name: reviewer
+    runtime: claude
+    required_inputs: [pr_url, head_sha]   # ゼロトークン事前検証契約
+```
+
+```bash
+# .env（権限 0600、24 文字以上の空白なし ASCII 印字可能文字、呼出元ごとに一意）
+# /v1/tasks と /mcp のみを許可し、/reload や /stop 等の管理 API 権限は付与しません。
+# 起動時に子プロセスの環境変数から自動的に除去されます。
+SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE=<24文字以上のトークンまたはWebUIで自動生成>
+SLACK_AGENT_CALLER_TOKEN_GITHUB_CI=<24文字以上のトークンまたはWebUIで自動生成>
+```
+
+#### 2. Google A2A 互換 HTTP ゲートウェイ（`ADMIN_BIND:ADMIN_PORT`、既定 `127.0.0.1:8766`）
+
+| エンドポイント | 認証 | 用途 |
+|----------------|------|------|
+| `GET /.well-known/agent.json` | 公開 | Agent Card 検出（対応機能、スキル定義、各 agent の `required_inputs` JSON Schema） |
+| `GET /v1/agents` | Caller / Owner Bearer | 呼出元がアクセス可能な専門 Agent の詳細スキル記述 |
+| `POST /v1/tasks` | Caller / Owner Bearer | タスク委任（`wait: true` 同期 `200`、`wait: false` 非同期 `202` + `task_id`） |
+| `GET /v1/tasks` | Caller / Owner Bearer | 呼出元または Agent Owner が閲覧可能な直近タスク一覧 |
+| `GET /v1/tasks/{task_id}` | Caller / Owner Bearer | タスク状態・`output_text`・成果物 `artifacts`・構造化 `handoff_result` の取得 |
+| `POST /v1/tasks/{task_id}/cancel` | Caller / Owner Bearer | 待機中（`submitted`）または実行中（`working`）タスクのキャンセル |
+| `GET /v1/tasks/{task_id}/events` | Caller / Owner Bearer | リアルタイム SSE ストリーム（`task.state`・OAR 進捗・`task.completed` / `task.failed`） |
+
+検出および同期・非同期呼出の例（Web UI の **「A2A curl 例をコピー」** ボタンで対象 Agent の `required_inputs` を自動補完したコマンドを生成可能）：
+
+```bash
+# 1. Agent Card と入力スキーマの取得
+curl -sS http://127.0.0.1:8766/.well-known/agent.json | jq .
+
+# 2. 同期タスク委任（wait=true、冪等キーと conversation_id キャッシュ継続対応）
+curl -sS -X POST http://127.0.0.1:8766/v1/tasks \
+  -H "Authorization: Bearer ${SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "target_agent": "reviewer",
+    "goal": "PR のセキュリティと並行処理リスクをレビューしてください",
+    "inputs": {
+      "pr_url": "https://github.com/acme/repo/pull/42",
+      "head_sha": "abc1234"
+    },
+    "done_criteria": ["ロック順序の確認", "エラー処理の検証"],
+    "conversation_id": "pr-42-review",
+    "idempotency_key": "pr-42-abc1234",
+    "wait": true
+  }'
+
+# 3. 非同期委任（wait=false -> 202 Accepted）+ Slack ミラー投稿 & HMAC 署名 Webhook
+# webhook_secret 指定時、完了通知に X-SAT-Signature-256: sha256=<hmac> ヘッダを付与
+curl -sS -X POST http://127.0.0.1:8766/v1/tasks \
+  -H "Authorization: Bearer ${SLACK_AGENT_CALLER_TOKEN_GITHUB_CI}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "target_agent": "reviewer",
+    "goal": "回帰レビューを実行",
+    "inputs": {"pr_url": "https://github.com/acme/repo/pull/42", "head_sha": "abc1234"},
+    "slack_mirror": {"channel": "C0123456789"},
+    "webhook_url": "https://ci.example.internal/hooks/agent-result",
+    "webhook_secret": "hmac-shared-secret",
+    "wait": false
+  }'
+```
+
+#### 3. MCP サーバー（Streamable HTTP `POST /mcp` および `--mcp-stdio`）
+
+JSON-RPC 2.0 MCP（`2024-11-05` / `2025-03-26`）にネイティブ対応し、4 つの標準ツールを公開します：
+- `list_team_agents`：呼出可能な専門 Agent・runtime・権限・`required_inputs` の一覧取得。
+- `delegate_task`：指定 Agent へのタスク委任（応答本文と構造化 `HANDOFF_RESULT` を返却）。
+- `get_task_result`：非同期 `task_id` の状態確認または完了待機（`wait: true`）。
+- `cancel_task`：実行中 `task_id` のキャンセル。
+
+**Web UI → 構成 → 外部呼出ホワイトリスト** で **「Cursor MCP JSON をコピー」** または **「Claude Desktop JSON をコピー」** をクリックすると、設定スニペットを即座にコピー＆プレビューできます（直前に自動生成した `sat_*` トークンも自動反映されます）：
+
+- **Cursor / Claude Code / Streamable HTTP ホスト（`.cursor/mcp.json`）**：
+  ```json
+  {
+    "mcpServers": {
+      "slack-agent-team": {
+        "url": "http://127.0.0.1:8766/mcp",
+        "headers": {
+          "Authorization": "Bearer <SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE>"
+        }
+      }
+    }
+  }
+  ```
+- **Claude Desktop / ローカル stdio ホスト（`claude_desktop_config.json`）**：
+  ```json
+  {
+    "mcpServers": {
+      "slack-agent-team": {
+        "command": "/path/to/SlackAIAgentTeam/.venv/bin/python",
+        "args": ["/path/to/SlackAIAgentTeam/multi_app.py", "--mcp-stdio"],
+        "cwd": "/path/to/SlackAIAgentTeam"
+      }
+    }
+  }
+  ```
+
+#### 4. Slack 外部連携 Bot（`trusted_caller_bots` + `HANDOFF` v2 / `HANDOFF_RESULT`）
+
+`trusted_caller_bots` に登録された外部 Slack Bot（`B...`）は、許可されたチーム Agent を `@mention` で呼び出せます：
+- **プロンプトサンドボックスと運用コマンド遮断**：外部 Bot の発言は `<external_agent_request caller_bot_id="B...">...</external_agent_request>` で隔離され、`!status` / `!reset` / `!stop` などの運用コマンドは無条件で拒否されます。
+- **スレッド単位のラウンド上限**：`ExternalBotRoundTracker` が `max_rounds_per_thread` を強制し、許可された人間が発言するとリセットされます。
+- **構造化 `HANDOFF` v2 と `HANDOFF_RESULT` レシート**：`required_inputs` 不足時は LLM を呼ばずに即時エラーを返し、完了時は応答末尾の行頭に機械可読な `HANDOFF_RESULT {...}`（`status`・`verdict`・`correlation_id`・`summary`・`artifacts`・`metrics`）を自動付与します。
+
+#### 5. Web UI での運用まとめ
+
+- **構成タブ（`Setup`）**：各 Agent の `required_inputs` 編集、`external_callers` / `trusted_caller_bots` の管理、`0600` `.env` トークンのワンクリック生成、Cursor / Claude Desktop MCP JSON と A2A `curl` 例のコピー＆プレビュー。
+- **監視タブ（`Monitor`）**：A2A / MCP / Slack Bot 呼出統計・ガード発火数・平均レイテンシの可視化、プロトコル/状態フィルタ、実行中外部タスクの 2 段階確認キャンセル。

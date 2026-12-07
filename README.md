@@ -13,7 +13,7 @@ Multiple agents run Socket Mode in one Python process. In channels, an agent spe
 | File | Role |
 |------|------|
 | `multi_app.py` | Multi-agent entry: Socket Mode wiring and runtime orchestration facade |
-| `slack_agent_team/` | Modular core package (inspired by Raft & OAR): `contracts`, `config` (incl. `OpenTeamFormat v1alpha1` import/export), `runtime` (quotas, concurrency limiter, driver registry, prompts), `oar` (`SessionKernel` monotonic record stream, subagent attribution, pre-retention redaction, typed control outcomes, pure `observe` folds, `/runtimes` orientation), `memory` (persistent `MEMORY.md` & Constructed Wake Context), `coordination` (`SeenFrontier`, `HeldDraftStore`, durable `REMINDER` scheduler, lifecycle reducer), `admin_api`, `webui_assets` |
+| `slack_agent_team/` | Modular core package (Hexagonal + Raft + OAR): `engine` (`AgentRunner`, transport-independent `SessionKey`), `gateway` (`TaskGateway`, scoped `GatewayAuthenticator`), `transports` (`slack_adapter`, Google A2A `a2a_http`, JSON-RPC `mcp_server`), `contracts`, `config` (incl. `OpenTeamFormat v1alpha1` import/export), `runtime` (quotas, concurrency limiter, driver registry, prompts), `oar` (`SessionKernel` monotonic record stream, subagent attribution, pre-retention redaction, typed control outcomes, pure `observe` folds, `/runtimes` orientation), `memory` (persistent `MEMORY.md` & Constructed Wake Context), `coordination` (`SeenFrontier`, `HeldDraftStore`, durable `REMINDER` scheduler, lifecycle reducer), `admin_api`, `webui_assets` |
 | `multi_core.py` | Pure logic layer (no slack/claude package deps) |
 | `state_store.py` | SQLite thread-state persistence (sessions / summaries survive restarts) |
 | `issue_claim.py` | Host-side GitHub issue claim tool (v2 lease: `claim` / `renew` / `release` / `verify`) |
@@ -222,6 +222,7 @@ Four tabs:
 **Monitor** (data from running `multi_app` admin API)
 
 - **Tracked issues**: open GitHub issues across the agents' effective repositories (number / title / status labels / assignee); 30s cache; needs local `gh` login
+- **External Gateway (A2A · MCP · Caller Bots)**: live 6-KPI telemetry strip (A2A / MCP / Slack Bot calls, active vs. completed, failed vs. canceled, contract preflight + authz rejections + idempotency hits, average duration & input tokens), active ACL policy chips, protocol/state filter pills, live task feed (showing Magpie route & `HANDOFF_RESULT` verdict/summary), and two-step inline cancellation for in-flight gateway tasks (`POST /api/live/gateway/tasks/{task_id}/cancel`, scoped per owner)
 - Top status: online / offline, agent count, busy threads, sessions, connections
 - Per-agent “node”: status rail, runtime·model, sessions / patrol, recent threads (busy / tokens / remaining budget / idle)
 - **Hot-swap model**: confirm in the card; applies to the running process next turn, no restart
@@ -240,6 +241,8 @@ Four tabs:
 - **Setup wizard**: generate per-agent manifest → **Create in Slack from this manifest** (opens Slack's create page already filled in; copying the manifest by hand still works) → paste tokens → verify (`auth.test` + `apps.connections.open`) → write `.env`
 - **Local workspace**: each agent card edits `workspace` and `github_repo`. **Check** confirms the directory exists, whether it is a git repo, its branch and origin, and warns when origin differs from the repo (GitHub collaboration would be disabled), with one click to adopt origin's repo; saving hot-reloads, and an empty `github_repo` inherits the default. Type the directory, click **Choose…** for the machine's own folder dialog (macOS, or a Linux desktop with zenity / kdialog), or **Browse** to walk folders in the page (home directory only, git repos marked). The GitHub repo field has **Choose…** too: pick from the repos the local gh account can see (switch owner or org, search); when the check finds the repo missing, **Create on GitHub** makes it (private, after a confirm). The check first makes sure gh is installed and signed in on this machine: missing gh links to the installer, a signed-out gh points to the Auth tab, and neither is misreported as an unreachable repo
 - **Edit persona** / **Add agent**
+- **Input contracts (`required_inputs`)**: per-agent visual contract editor (plus New Agent support) with preset quick-toggle pills (`pr_url`, `head_sha`, `issue_url`, `artifact`); missing fields fail fast at zero LLM token cost and hot-reload immediately on save
+- **External Caller Whitelist & one-click client export**: visual editor for `external_callers` (caller ID, description, clickable `allowed_agents` pills, `.env` `0o600` token status, paste or one-click `sat_*` token generator with one-time copy box) and `trusted_caller_bots` (Slack `B...` Bot ID, `max_rounds_per_thread` `1–50`, `allowed_agents` pills). Each caller row and the card toolbar also provide one-click copy + inline preview buttons for **Cursor MCP JSON** (`.cursor/mcp.json` Streamable HTTP `/mcp`), **Claude Desktop MCP JSON** (`claude_desktop_config.json` `--mcp-stdio`), and **Google A2A `curl` examples** (automatically pre-filling the allowed target agent's `required_inputs` and any freshly generated token)
 
 **Auth** verifies the Claude, Codex, and GitHub login in the environment that
 actually runs the agent (Docker when available, otherwise the host). Each owner
@@ -768,14 +771,136 @@ deferred until idle). Restart after changing patrol interval/channel. Logs and
 
 ### External Agent Gateway (Hexagonal Architecture: Slack, Google A2A & MCP)
 
-The execution core (`AgentRunner` + `SessionKey`) is transport-independent, allowing external orchestrators, IDEs, and third-party agents to invoke specialists through three protocols while sharing owner quotas, node concurrency limits, thread worktrees, and Magpie prompt-cache hysteresis:
+The execution core (`AgentRunner` + `SessionKey`) is transport-independent, allowing external orchestrators, IDEs, and third-party agents to invoke specialists through **Google A2A HTTP**, **MCP Server**, and **Slack Caller Bots** while sharing owner quotas, node concurrency limits, thread worktrees, OAR `SessionKernel` audit records, and Magpie prompt-cache hysteresis.
 
-1. **Slack External Caller Bots (`trusted_caller_bots` + `HANDOFF` v2 / `HANDOFF_RESULT`)**
-   - Declare `trusted_caller_bots` in `agents.yaml` with `allowed_agents` ACLs and `max_rounds_per_thread` caps (reset when an authorized human speaks).
-   - External bot instructions are isolated inside `<external_agent_request>` boundaries and blocked from `!` operator commands.
-   - Agents can declare zero-token `required_inputs` preflight contracts (e.g. `[pr_url, head_sha]`), and replies automatically append a column-0 `HANDOFF_RESULT {...}` receipt (`status`, `verdict`, `correlation_id`, `artifacts`, `metrics`).
-2. **Google A2A-Compatible HTTP Gateway (served on `ADMIN_BIND:ADMIN_PORT`, default `127.0.0.1:8766`)**
-   - `GET /.well-known/agent.json` (anonymous Agent Card & skill schemas), `GET /v1/agents`, `POST /v1/tasks` (`wait=true` sync `200` / `wait=false` async `202`, `idempotency_key` deduplication, warm `conversation_id` continuation, optional `slack_mirror`, and HMAC-SHA256 `X-SlackAgentTeam-Signature` webhooks), `GET /v1/tasks/{task_id}`, `POST /v1/tasks/{task_id}/cancel`, and `GET /v1/tasks/{task_id}/events` (live SSE stream).
-   - Authenticated via scoped `SLACK_AGENT_CALLER_TOKEN_<CALLER_ID>` secrets (`>=24` printable chars) paired with `external_callers` ACLs — isolated from `/reload` and `/state` operator endpoints and scrubbed from child environments at startup.
-3. **MCP Server (`POST /mcp` Streamable HTTP & `python multi_app.py --mcp-stdio`)**
-   - Exposes `list_team_agents`, `delegate_task`, `get_task_result`, and `cancel_task` over JSON-RPC 2.0 MCP (`2024-11-05` / `2025-03-26`) for Claude Code, Cursor, and external MCP hosts.
+#### 1. Declarative Configuration (`agents.yaml` + `.env` or Web UI)
+
+You can configure all three entry points visually in the Web UI (**Setup → External Caller Whitelist** and per-agent **Input contract** editors), or directly in `agents.yaml` and `.env`:
+
+```yaml
+# agents.yaml
+external_callers:
+  cursor_ide:
+    description: "Cursor IDE MCP & A2A caller"
+    allowed_agents: [dev, reviewer, qa]   # omit or [] to allow all local agents
+  github_ci:
+    description: "CI review pipeline"
+    allowed_agents: [reviewer]
+
+trusted_caller_bots:
+  B01EXTORCH:
+    allowed_agents: [dev, reviewer]
+    max_rounds_per_thread: 4              # auto-resets when an authorized human speaks
+
+agents:
+  - name: reviewer
+    runtime: claude
+    required_inputs: [pr_url, head_sha]   # zero-token preflight contract
+```
+
+```bash
+# .env (0600 permissions; >=24 printable non-whitespace ASCII chars, unique per caller)
+# Scoped strictly to /v1/tasks and /mcp — never grants /reload, /stop, or control-plane access,
+# and automatically scrubbed from child agent subprocess environments at startup.
+SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE=<24+_char_secret_or_generate_in_webui>
+SLACK_AGENT_CALLER_TOKEN_GITHUB_CI=<24+_char_secret_or_generate_in_webui>
+```
+
+#### 2. Google A2A-Compatible HTTP Gateway (`ADMIN_BIND:ADMIN_PORT`, default `127.0.0.1:8766`)
+
+| Endpoint | Auth | Purpose |
+|----------|------|---------|
+| `GET /.well-known/agent.json` | Public | Agent Card discovery (protocol capabilities, skill cards, and per-agent `required_inputs` JSON Schemas) |
+| `GET /v1/agents` | Caller / Owner Bearer | Authenticated specialist skill descriptors visible to the caller |
+| `POST /v1/tasks` | Caller / Owner Bearer | Delegate a task (`wait: true` sync `200`, or `wait: false` async `202` with `task_id`) |
+| `GET /v1/tasks` | Caller / Owner Bearer | List recent gateway tasks visible to this caller or agent owner |
+| `GET /v1/tasks/{task_id}` | Caller / Owner Bearer | Poll task state, `output_text`, outbox `artifacts`, and structured `handoff_result` |
+| `POST /v1/tasks/{task_id}/cancel` | Caller / Owner Bearer | Gracefully cancel an in-flight `submitted` or `working` task |
+| `GET /v1/tasks/{task_id}/events` | Caller / Owner Bearer | Real-time SSE stream (`task.state`, OAR progress frames, terminal `task.completed` / `task.failed`) |
+
+Example discovery and synchronous / asynchronous invocation (or click **Copy A2A curl example** in Web UI Setup to generate a command pre-filled with the target agent's `required_inputs`):
+
+```bash
+# 1. Discover Agent Card & skill input schemas
+curl -sS http://127.0.0.1:8766/.well-known/agent.json | jq .
+
+# 2. Synchronous delegation (wait=true) with structured inputs, idempotency, and warm session reuse
+curl -sS -X POST http://127.0.0.1:8766/v1/tasks \
+  -H "Authorization: Bearer ${SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "target_agent": "reviewer",
+    "goal": "Review the PR diff for security and concurrency regressions",
+    "inputs": {
+      "pr_url": "https://github.com/acme/repo/pull/42",
+      "head_sha": "abc1234"
+    },
+    "done_criteria": ["Check lock ordering", "Verify error handling"],
+    "conversation_id": "pr-42-review",
+    "idempotency_key": "pr-42-abc1234",
+    "wait": true
+  }'
+
+# 3. Asynchronous delegation (wait=false -> 202 Accepted) + optional Slack thread mirror & HMAC webhook
+# When webhook_secret is supplied, completion callbacks include header: X-SAT-Signature-256: sha256=<hmac>
+curl -sS -X POST http://127.0.0.1:8766/v1/tasks \
+  -H "Authorization: Bearer ${SLACK_AGENT_CALLER_TOKEN_GITHUB_CI}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "target_agent": "reviewer",
+    "goal": "Run deep regression review",
+    "inputs": {"pr_url": "https://github.com/acme/repo/pull/42", "head_sha": "abc1234"},
+    "slack_mirror": {"channel": "C0123456789"},
+    "webhook_url": "https://ci.example.internal/hooks/agent-result",
+    "webhook_secret": "hmac-shared-secret",
+    "wait": false
+  }'
+```
+
+#### 3. MCP Server (`POST /mcp` Streamable HTTP & `--mcp-stdio`)
+
+`SlackAgentTeam` implements JSON-RPC 2.0 MCP (`2024-11-05` / `2025-03-26`) natively in both HTTP and stdio modes, exposing four tools:
+- `list_team_agents`: inspect callable specialists, runtimes, tool capabilities, and `required_inputs`.
+- `delegate_task`: delegate a task (`target_agent`, `goal`, `inputs`, `done_criteria`, `context_urls`, `conversation_id`, `idempotency_key`, `difficulty_hint`, `wait`) and receive its full reply + structured `HANDOFF_RESULT`.
+- `get_task_result`: inspect or await (`wait: true`) an async `task_id`.
+- `cancel_task`: cancel an in-flight `task_id`.
+
+In **Web UI → Setup → External Caller Whitelist**, click **Copy Cursor MCP JSON** or **Copy Claude Desktop JSON** to copy ready-to-use configs (if you just clicked **Generate token** + **Save**, the newly generated `sat_*` token is filled in automatically):
+
+- **Cursor / Claude Code / Streamable HTTP Host (`.cursor/mcp.json`)**:
+  ```json
+  {
+    "mcpServers": {
+      "slack-agent-team": {
+        "url": "http://127.0.0.1:8766/mcp",
+        "headers": {
+          "Authorization": "Bearer <SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE>"
+        }
+      }
+    }
+  }
+  ```
+- **Claude Desktop / Local stdio Host (`claude_desktop_config.json`)**:
+  ```json
+  {
+    "mcpServers": {
+      "slack-agent-team": {
+        "command": "/path/to/SlackAIAgentTeam/.venv/bin/python",
+        "args": ["/path/to/SlackAIAgentTeam/multi_app.py", "--mcp-stdio"],
+        "cwd": "/path/to/SlackAIAgentTeam"
+      }
+    }
+  }
+  ```
+
+#### 4. Slack External Caller Bots (`trusted_caller_bots` + `HANDOFF` v2 / `HANDOFF_RESULT`)
+
+External Slack Bots (`bot_id` starting with `B...`) listed under `trusted_caller_bots` can `@mention` allowed team agents in Slack channels or threads:
+- **Prompt sandboxing & command guard**: external bot text is wrapped inside `<external_agent_request caller_bot_id="B...">...</external_agent_request>` untrusted-data tags, and `!status` / `!reset` / `!stop` operator commands from external bots are unconditionally blocked.
+- **Per-thread loop cap**: `ExternalBotRoundTracker` enforces `max_rounds_per_thread` per Slack thread and resets the counter whenever an allowlisted human posts in that thread.
+- **Structured `HANDOFF` v2 & `HANDOFF_RESULT` receipts**: external bots can pass `correlation_id` and `inputs` (e.g. `pr_url=...`) in a `HANDOFF` block; missing `required_inputs` return an immediate structured error without invoking the LLM, and every completed turn appends a column-0 machine-parseable `HANDOFF_RESULT {...}` line (`status`, `verdict`, `correlation_id`, `summary`, `artifacts`, `metrics`).
+
+#### 5. Web UI Operations Summary
+
+- **Setup (`团队构成`)**: configure per-agent `required_inputs` contracts, manage `external_callers` and `trusted_caller_bots`, generate `0600` `.env` caller tokens with one click, and copy/preview Cursor MCP JSON, Claude Desktop MCP JSON, and A2A `curl` commands.
+- **Monitor (`监控`)**: track real-time A2A / MCP / Slack Caller Bot call counts, preflight & authz guard hits, latency/token metrics, filter live tasks by protocol or status, and cancel running external tasks with two-step inline confirmation.

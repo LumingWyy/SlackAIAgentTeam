@@ -104,6 +104,26 @@ def test_all_readmes_document_thread_worktree_safety_and_lifecycle():
         assert "branch" in text
 
 
+def test_all_readmes_document_external_gateway_a2a_mcp_and_webui_export():
+    for name in ("README.md", "README.zh.md", "README.ja.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        for token in (
+            "/.well-known/agent.json",
+            "/v1/tasks",
+            "X-SAT-Signature-256",
+            "--mcp-stdio",
+            ".cursor/mcp.json",
+            "claude_desktop_config.json",
+            "trusted_caller_bots",
+            "external_callers",
+            "required_inputs",
+            "HANDOFF_RESULT",
+        ):
+            assert token in text, f"{name} missing {token!r}"
+    env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "SLACK_AGENT_CALLER_TOKEN_" in env_example
+
+
 def test_only_public_ca_certificates_reach_the_image():
     """certs/ may hold a network's root CA; nothing else there enters the build."""
     ignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()

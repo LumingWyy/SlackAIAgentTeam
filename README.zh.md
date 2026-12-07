@@ -13,7 +13,7 @@
 | 文件 | 作用 |
 |------|------|
 | `multi_app.py` | 多 agent 入口：Socket Mode 接线与运行时生命周期编排（向后兼容门面） |
-| `slack_agent_team/` | 模块化核心包（参考 Raft 与 OAR 架构）：`contracts`、`config`（含 `OpenTeamFormat v1alpha1` 导入导出）、`runtime`（配额/并发准入/驱动注册表/提示词）、`oar`（`SessionKernel` 单调事件流、子代理归因、预留前脱敏、诚实控制结果、纯函数观测折叠与 `/runtimes` 探针）、`memory`（持久化 `MEMORY.md` 与跨引擎 Constructed Wake Context 续接）、`coordination`（`SeenFrontier`、`HeldDraftStore`、持久化 `REMINDER` 自提醒与纯函数生命周期状态机）、`admin_api`、`webui_assets` |
+| `slack_agent_team/` | 模块化核心包（六边形架构 + Raft + OAR）：`engine`（`AgentRunner` 与协议无关 `SessionKey`）、`gateway`（`TaskGateway` 与受限凭证 `GatewayAuthenticator`）、`transports`（`slack_adapter`、Google A2A `a2a_http`、JSON-RPC `mcp_server`）、`contracts`、`config`（含 `OpenTeamFormat v1alpha1` 导入导出）、`runtime`（配额/并发准入/驱动注册表/提示词）、`oar`（`SessionKernel` 单调事件流、子代理归因、预留前脱敏、诚实控制结果、纯函数观测折叠与 `/runtimes` 探针）、`memory`（持久化 `MEMORY.md` 与跨引擎 Constructed Wake Context 续接）、`coordination`（`SeenFrontier`、`HeldDraftStore`、持久化 `REMINDER` 自提醒与纯函数生命周期状态机）、`admin_api`、`webui_assets` |
 | `multi_core.py` | 纯逻辑层（不依赖 slack/claude 包） |
 | `state_store.py` | SQLite 线程状态持久化（会话/交接摘要跨重启保留） |
 | `issue_claim.py` | 宿主侧 GitHub issue 认领工具（v2 租约：`claim` / `renew` / `release` / `verify`） |
@@ -215,6 +215,7 @@ make webui        # = .venv/bin/python webui.py → http://127.0.0.1:8765
 **监控**（数据来自运行中的 `multi_app` 管理 API）
 
 - **跟踪的 issues**：各 agent 有效仓库中的 open GitHub issue（编号 / 标题 / status 标签 / 经办人）；30 秒缓存；需本机 `gh` 已登录
+- **外部网关（A2A · MCP · 外部 Bot）实时监控**：6 项核心指标条（A2A / MCP / 外部 Slack Bot 调用计数、运行中/已完成、失败/已取消、契约前置拦截 + 权限拒绝 + 幂等命中、平均耗时与输入 Token）、当前生效 ACL 策略徽章、协议/状态筛选栏、实时任务流（含 Magpie 路由信息与 `HANDOFF_RESULT` 结论摘要），以及面向进行中外部任务的二次内联确认取消（`POST /api/live/gateway/tasks/{task_id}/cancel`，严格按 owner 隔离）
 - 顶部状态：在线 / 离线、agent 数、忙碌线程、会话、连接
 - 每个 agent「节点」：状态条、runtime·模型、会话 / 巡检、近期线程（忙碌 / tokens / 剩余预算 / 空闲）
 - **热切换模型**：在卡片内确认后，对运行中进程下一回合生效，无需重启
@@ -233,6 +234,8 @@ make webui        # = .venv/bin/python webui.py → http://127.0.0.1:8765
 - **设置向导**：为每个 agent 生成 manifest →「用此 manifest 在 Slack 创建」（打开已预填的 Slack 创建页面；也可复制 manifest 手动创建）→ 粘贴 token → 校验（`auth.test` + `apps.connections.open`）→ 写入 `.env`
 - **本地 workspace**：每张 agent 卡片可修改 workspace 与 `github_repo`。「检查」会确认目录存在、是否为 git 仓库、当前分支与 origin，并在 origin 与仓库不一致时提示（否则 GitHub 协作会被禁用），可一键改用 origin 的仓库；保存后热加载，`github_repo` 留空表示沿用默认。目录可以手动输入，也可以点「选择…」弹出本机系统的选文件夹窗口（macOS，或装有 zenity / kdialog 的 Linux 桌面），或点「浏览」在页面内逐级选择（只能浏览主目录，git 仓库会标出）。GitHub 仓库也可以点「选择…」从本机 gh 账号能访问的仓库里挑（可切换 owner 与组织、可搜索）；检查发现仓库不存在时，可一键「在 GitHub 创建」（默认私有，先确认）。检查会先确认本机装有 gh 并已登录：未安装时给出安装链接，未登录时引导到「认证」页登录，不会误报为仓库不可用
 - **编辑 persona** / **添加 agent**
+- **输入契约（`required_inputs`）**：每张 agent 卡片（及「添加 agent」面板）内置可视化契约编辑器与常用字段一键切换胶囊（`pr_url`、`head_sha`、`issue_url`、`artifact`）；缺失字段在零模型 Token 消耗下即时拦截返回结构化错误，保存后立即热生效
+- **外部调用白名单与客户端配置一键导出**：可视化管理 `external_callers`（调用方 ID、备注、点选 `allowed_agents` 胶囊、`.env` `0600` 令牌状态、粘贴或一键生成 `sat_*` 令牌并提供一次性复制栏）与 `trusted_caller_bots`（Slack `B...` Bot ID、单线程轮次上限 `1–50`、`allowed_agents` 胶囊）。每条调用方行与卡片底部工具栏均支持一键复制并内联预览 **Cursor MCP JSON**（`.cursor/mcp.json` Streamable HTTP `/mcp`）、**Claude Desktop MCP JSON**（`claude_desktop_config.json` 本地 `--mcp-stdio`）以及 **Google A2A `curl` 调用示例**（自动预填首个允许调用 Agent 的 `required_inputs` 与刚生成的新令牌）
 
 **认证**用于验证 Agent 实际运行环境中的 Claude、Codex 与 GitHub 登录
 （有 Docker 时优先容器，否则本机）。每个 owner 只连接自己的账号。
@@ -724,16 +727,136 @@ pending config 与 patrol 状态。
 
 ### 外部 Agent 调用网关（六边形架构：Slack / Google A2A / MCP）
 
-内核（`AgentRunner` + `SessionKey`）与传输层完全解耦，外部编排器、IDE 或第三方 Agent 可通过三种协议安全调用团队内的专职 Agent，共享同一套配额、并发控制、Worktree 隔离与 Magpie 提示缓存防抖：
+内核（`AgentRunner` + `SessionKey`）与传输层完全解耦，外部编排器、IDE 或第三方 Agent 可通过 **Google A2A HTTP**、**MCP Server** 与 **Slack 外部协作 Bot** 三种协议安全调用团队内的专职 Agent，共享同一套 Owner 配额、节点并发控制、线程 Worktree 隔离、OAR `SessionKernel` 审计事件与 Magpie 提示缓存防抖。
 
-1. **Slack 外部协作 Bot（`trusted_caller_bots` + `HANDOFF` v2 / `HANDOFF_RESULT`）**
-   - 在 `agents.yaml` 配置 `trusted_caller_bots`（支持 `allowed_agents` 白名单与 `max_rounds_per_thread` 防死循环上限；人类发言自动重置计数）。
-   - 外部 Bot 指令自动包裹在 `<external_agent_request>` 隔离沙箱内，禁止执行 `!reset` 等运维命令。
-   - Agent 可配置 `required_inputs: [pr_url, head_sha]` 零 Token 前置契约校验；回复末尾自动追加列首 `HANDOFF_RESULT {...}` 结构化回执（含 `status`、`verdict`、`correlation_id`、`artifacts` 与路由指标）。
-2. **Google A2A 兼容 HTTP 网关（挂载于 Admin 端口，默认 `127.0.0.1:8766`）**
-   - `GET /.well-known/agent.json`（匿名发现 Agent Card 与各专职角色 `required_inputs`）与 `GET /v1/agents`。
-   - `POST /v1/tasks`（支持 `wait: true` 同步 200、`wait: false` 异步 202、`idempotency_key` 幂等去重、`conversation_id` 热缓存续接、`slack_mirror` 频道透明镜像，以及 HMAC-SHA256 `X-SlackAgentTeam-Signature` 签名 Webhook 回调）。
-   - `GET /v1/tasks/{task_id}`、`POST /v1/tasks/{task_id}/cancel` 与 `GET /v1/tasks/{task_id}/events`（实时 SSE 事件流）。
-   - 外部调用方使用独立受限凭证 `SLACK_AGENT_CALLER_TOKEN_<CALLER_ID>`（≥24 字符，配合 `external_callers` ACL），绝不授予 `/reload`、`/stop` 等控制面权限，且启动时自动从子进程环境变量中擦除。
-3. **MCP Server（Streamable HTTP `POST /mcp` 与 `--mcp-stdio`）**
-   - 原生支持 JSON-RPC 2.0 MCP（`2024-11-05` / `2025-03-26`），暴露 `list_team_agents`、`delegate_task`、`get_task_result`、`cancel_task` 四个标准工具，可直接接入 Claude Code、Cursor 或任意 MCP Host。
+#### 1. 声明式配置（`agents.yaml` + `.env` 或 Web UI 可视化表单）
+
+可在 Web UI **「团队构成 → 外部调用白名单」** 与各 Agent 卡片的 **「输入契约 (`required_inputs`)」** 中直接可视化配置，也可手动编写 `agents.yaml` 与 `.env`：
+
+```yaml
+# agents.yaml
+external_callers:
+  cursor_ide:
+    description: "Cursor IDE MCP 与 A2A 调用方"
+    allowed_agents: [dev, reviewer, qa]   # 留空或省略表示允许全部本地 agent
+  github_ci:
+    description: "CI 自动代码审查流水线"
+    allowed_agents: [reviewer]
+
+trusted_caller_bots:
+  B01EXTORCH:
+    allowed_agents: [dev, reviewer]
+    max_rounds_per_thread: 4              # 授权人类在该线程发言后自动重置计数
+
+agents:
+  - name: reviewer
+    runtime: claude
+    required_inputs: [pr_url, head_sha]   # 零 Token 前置必填字段契约
+```
+
+```bash
+# .env（0600 权限；至少 24 位无空白可打印 ASCII 字符，每个调用方独立唯一）
+# 仅授予 /v1/tasks 与 /mcp 调用权，绝不赋予 /reload、/stop 等控制面权限，
+# 且启动时自动从子进程环境变量中擦除，防止 Agent 工具读取泄露。
+SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE=<24位以上密钥或在WebUI一键生成>
+SLACK_AGENT_CALLER_TOKEN_GITHUB_CI=<24位以上密钥或在WebUI一键生成>
+```
+
+#### 2. Google A2A 兼容 HTTP 网关（挂载于 `ADMIN_BIND:ADMIN_PORT`，默认 `127.0.0.1:8766`）
+
+| 端点 | 认证 | 说明 |
+|------|------|------|
+| `GET /.well-known/agent.json` | 公开匿名 | Agent Card 能力发现（协议特性、各角色技能卡与 `required_inputs` JSON Schema） |
+| `GET /v1/agents` | Caller / Owner Bearer | 获取当前调用方有权访问的专职 Agent 详细技能描述 |
+| `POST /v1/tasks` | Caller / Owner Bearer | 委派任务（`wait: true` 同步返回 `200`，`wait: false` 异步返回 `202` 与 `task_id`） |
+| `GET /v1/tasks` | Caller / Owner Bearer | 列出当前调用方或 Agent Owner 可见的近期网关任务 |
+| `GET /v1/tasks/{task_id}` | Caller / Owner Bearer | 查询任务状态、`output_text`、产物附件 `artifacts` 与 `handoff_result` |
+| `POST /v1/tasks/{task_id}/cancel` | Caller / Owner Bearer | 优雅取消排队中（`submitted`）或执行中（`working`）的任务 |
+| `GET /v1/tasks/{task_id}/events` | Caller / Owner Bearer | 实时 SSE 事件流（`task.state`、OAR 进度帧与终态 `task.completed` / `task.failed`） |
+
+能力发现与同步/异步调用示例（也可在 Web UI 外部调用白名单中点击 **「复制 A2A curl 示例」** 一键生成已自动预填目标 Agent `required_inputs` 的命令）：
+
+```bash
+# 1. 发现 Agent Card 与各角色输入契约 Schema
+curl -sS http://127.0.0.1:8766/.well-known/agent.json | jq .
+
+# 2. 同步委派任务（wait=true），支持幂等去重与 conversation_id 热缓存续接
+curl -sS -X POST http://127.0.0.1:8766/v1/tasks \
+  -H "Authorization: Bearer ${SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "target_agent": "reviewer",
+    "goal": "审查该 PR 的并发与权限边界风险",
+    "inputs": {
+      "pr_url": "https://github.com/acme/repo/pull/42",
+      "head_sha": "abc1234"
+    },
+    "done_criteria": ["检查锁顺序", "核对错误处理分支"],
+    "conversation_id": "pr-42-review",
+    "idempotency_key": "pr-42-abc1234",
+    "wait": true
+  }'
+
+# 3. 异步委派（wait=false -> 202 Accepted）+ Slack 频道镜像与 HMAC 签名 Webhook 回调
+# 传入 webhook_secret 时，完成回调请求头附带 X-SAT-Signature-256: sha256=<hmac>
+curl -sS -X POST http://127.0.0.1:8766/v1/tasks \
+  -H "Authorization: Bearer ${SLACK_AGENT_CALLER_TOKEN_GITHUB_CI}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "target_agent": "reviewer",
+    "goal": "执行完整回归审查",
+    "inputs": {"pr_url": "https://github.com/acme/repo/pull/42", "head_sha": "abc1234"},
+    "slack_mirror": {"channel": "C0123456789"},
+    "webhook_url": "https://ci.example.internal/hooks/agent-result",
+    "webhook_secret": "hmac-shared-secret",
+    "wait": false
+  }'
+```
+
+#### 3. MCP Server（Streamable HTTP `POST /mcp` 与 `--mcp-stdio`）
+
+原生实现 JSON-RPC 2.0 MCP（`2024-11-05` / `2025-03-26`），同时支持远程/本机 HTTP 与本地 stdio 两种接入方式，暴露 4 个标准工具：
+- `list_team_agents`：查看可调用的专职 Agent、运行时引擎、工具权限与 `required_inputs`。
+- `delegate_task`：向指定 Agent 委派任务（支持 `target_agent`、`goal`、`inputs`、`done_criteria`、`context_urls`、`conversation_id`、`idempotency_key`、`difficulty_hint`、`wait`），直接返回完整回复与结构化 `HANDOFF_RESULT`。
+- `get_task_result`：查询或阻塞等待（`wait: true`）指定 `task_id` 的执行结果。
+- `cancel_task`：取消执行中的 `task_id`。
+
+在 **Web UI → 团队构成 → 外部调用白名单** 中点击 **「复制 Cursor MCP JSON」** 或 **「复制 Claude Desktop JSON」** 即可一键复制并内联预览配置（若刚点击「自动生成令牌」并保存，会自动填入新生成的 `sat_*` 令牌）：
+
+- **Cursor / Claude Code / Streamable HTTP 客户端（`.cursor/mcp.json`）**：
+  ```json
+  {
+    "mcpServers": {
+      "slack-agent-team": {
+        "url": "http://127.0.0.1:8766/mcp",
+        "headers": {
+          "Authorization": "Bearer <SLACK_AGENT_CALLER_TOKEN_CURSOR_IDE>"
+        }
+      }
+    }
+  }
+  ```
+- **Claude Desktop / 本地 stdio 客户端（`claude_desktop_config.json`）**：
+  ```json
+  {
+    "mcpServers": {
+      "slack-agent-team": {
+        "command": "/path/to/SlackAIAgentTeam/.venv/bin/python",
+        "args": ["/path/to/SlackAIAgentTeam/multi_app.py", "--mcp-stdio"],
+        "cwd": "/path/to/SlackAIAgentTeam"
+      }
+    }
+  }
+  ```
+
+#### 4. Slack 外部协作 Bot（`trusted_caller_bots` + `HANDOFF` v2 / `HANDOFF_RESULT`）
+
+配置在 `trusted_caller_bots` 中的外部 Slack Bot（`B...`）可在频道或线程中直接 `@mention` 允许调用的团队 Agent：
+- **提示词沙箱与命令拦截**：外部 Bot 消息正文自动包裹在 `<external_agent_request caller_bot_id="B...">...</external_agent_request>` 非信任边界标签内，并强制拦截 `!status` / `!reset` / `!stop` 等运维指令。
+- **单线程防死循环上限**：`ExternalBotRoundTracker` 按线程强制执行 `max_rounds_per_thread` 轮次上限；白名单人类用户在该线程发言后计数自动清零。
+- **结构化 `HANDOFF` v2 与 `HANDOFF_RESULT` 回执**：支持通过 `HANDOFF` 块传入 `correlation_id` 与 `inputs`；若缺少目标 Agent 的 `required_inputs` 则零 Token 立即报错返回，任务完成后自动在回复末尾列首追加机器可解析的 `HANDOFF_RESULT {...}` JSON 回执（含 `status`、`verdict`、`correlation_id`、`summary`、`artifacts`、`metrics`）。
+
+#### 5. Web UI 可视化配置与运维一览
+
+- **团队构成页（`Setup`）**：可视化编辑每个 Agent 的 `required_inputs`、增删 `external_callers` 与 `trusted_caller_bots`、一键生成 `0600` `.env` Bearer 令牌，并一键复制/预览 Cursor MCP JSON、Claude Desktop MCP JSON 与 A2A `curl` 示例。
+- **监控页（`Monitor`）**：实时统计 A2A / MCP / 外部 Slack Bot 调用量、契约拦截与权限拒绝次数、平均耗时与 Token 消耗，支持按协议/状态筛选任务流并原地二次确认取消运行中任务。
