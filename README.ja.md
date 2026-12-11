@@ -520,10 +520,11 @@ runtime/workspace/repository を含む snapshot は全体を deferred にしま�
 後続 reload は pending snapshot を丸ごと置換（last-write-wins）し、queued を
 含む Slack/patrol work が success/error/cancel のいずれで終了しても自動消費
 します。repository/workspace を active にする前に正確な
-`(realpath workspace, repository)` を preflight します。失敗時は旧 config と
-session を完全維持します。`/reload` は agent ごとの `applied` / `deferred` /
-`skipped` / `restart_required` / `failed` を返し、`/state` で pending を確認
-できます。agent の追加/削除、token 環境変数、identity/node/project、patrol
+`(realpath workspace, repository)` を preflight します。失敗時（git でない
+workspace など）は注意のみで、起動時と同じくその agent の GitHub 連携を無効にして
+config を適用します。`/reload` は agent ごとの `applied` / `deferred` /
+`skipped` / `restart_required` / `failed` と注意用の `warnings` を返し、
+`/state` で pending を確認できます。agent の追加/削除、token 環境変数、identity/node/project、patrol
 schedule の変更は再起動が必要です。
 
 handoff はコードで 1 target に制限されます。複数 agent を mention した場合は
@@ -655,8 +656,8 @@ agents:
     github_repo: ""        # この agent だけ GitHub 無効
 ```
 
-repository/workspace は target preflight 成功後に hot 適用（busy なら deferred）
-します。patrol interval/channel の変更後は再起動してください。active repo、
+repository/workspace は target preflight 後に hot 適用（busy なら deferred）
+します。preflight 失敗時は GitHub なしで適用し、注意を表示します。patrol interval/channel の変更後は再起動してください。active repo、
 pending config、patrol 状態は log と `/state` で確認できます。
 
 ### 外部 Agent 連携ゲートウェイ（ヘキサゴナル設計：Slack / Google A2A / MCP）

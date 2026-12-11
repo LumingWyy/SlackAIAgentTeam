@@ -582,9 +582,10 @@ workspace 仍可运行。超过容量时不会创建 task，只返回一次 busy
 完整快照进入 deferred，后一次 reload 会整体覆盖旧 pending（last-write-wins）。
 所有已运行或排队的 Slack/patrol 工作无论 success/error/cancel 都结束后会自动
 消费 pending。repository/workspace 生效前必须通过精确
-`(realpath workspace, repository)` 预检；失败则完整保留旧配置与 session。
+`(realpath workspace, repository)` 预检；失败（如 workspace 不是 git 仓库）
+只做提醒：与启动时一样关闭该 agent 的 GitHub 联动，配置照常生效。
 `/reload` 按 agent 返回 `applied`、`deferred`、`skipped`、
-`restart_required`、`failed`，`/state` 可观察 pending。新增/删除 agent、
+`restart_required`、`failed`，以及提醒用的 `warnings`，`/state` 可观察 pending。新增/删除 agent、
 token 环境变量、identity/node/project、patrol 调度变更仍需重启进程。
 
 handoff 在代码中强制单目标：一条消息提及多个已注册 agent 时只保留第一个，
@@ -721,7 +722,7 @@ agents:
     github_repo: ""             # 只禁用此 agent 的 GitHub
 ```
 
-repository/workspace 变更会在 target 预检通过后热应用（busy 时 deferred）。
+repository/workspace 变更会在 target 预检后热应用（busy 时 deferred）；预检失败则不联动 GitHub 并提醒。
 修改 patrol interval/channel 后需重启。日志和 `/state` 会显示 active repo、
 pending config 与 patrol 状态。
 

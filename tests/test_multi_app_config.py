@@ -8936,9 +8936,10 @@ def test_deferred_reload_is_last_write_wins_and_clears_sessions_only_on_apply(
     assert agent.status_snapshot()["config_reload"]["pending"] is None
 
 
-def test_deferred_repo_preflight_failure_keeps_complete_old_snapshot(
+def test_deferred_repo_preflight_failure_applies_config_without_github(
     tmp_path, monkeypatch
 ):
+    """A failed GitHub target is a notice: config applies, GitHub stays off."""
     import asyncio
 
     import multi_app
@@ -8982,14 +8983,16 @@ def test_deferred_repo_preflight_failure_keeps_complete_old_snapshot(
         "persona",
         "workspace",
     ]
-    assert consumed["status"] == "failed"
-    assert "origin" in consumed["error"]
-    assert agent.cfg.github_repo == "acme/old"
-    assert agent.github_repo == "acme/old"
-    assert agent.cfg.workspace == "/ws/a"
-    assert agent.cfg.persona == "old"
-    assert agent.sessions == {"C:1": "old-session"}
-    assert agent._config_gen == 0
+    assert consumed["status"] == "applied"
+    assert consumed["warnings"] == [
+        "GitHub disabled: origin does not match configured repo"
+    ]
+    assert agent.cfg.github_repo == "acme/new"
+    assert agent.github_repo is None
+    assert agent.cfg.workspace == "/ws/new"
+    assert agent.cfg.persona == "new"
+    assert agent.sessions == {}
+    assert agent._config_gen == 1
 
 
 def test_admin_reload_consumes_idle_repo_preflight_and_reports_final_result(
@@ -9050,6 +9053,80 @@ def test_admin_reload_consumes_idle_repo_preflight_and_reports_final_result(
     assert report["summary"]["applied"] == 1
     assert report["agents"]["a"]["deferred"] == []
     assert agent.github_repo == "acme/new"
+    assert state["agents"][0]["config_reload"]["pending"] is None
+
+
+def test_admin_reload_non_git_workspace_applies_with_github_notice(
+    tmp_path, monkeypatch
+):
+    """Inherited repo + non-git workspace: saved and applied, GitHub only warned."""
+    import asyncio
+
+    import multi_app
+    from aiohttp.test_utils import TestClient, TestServer
+    from multi_app import build_admin_app
+
+    agent, gcfg, path = _make_agent(
+        tmp_path,
+        monkeypatch,
+        """
+        github:
+          repo: acme/default
+        agents:
+          - name: a
+            persona: old
+            workspace: /ws/a
+        """,
+    )
+    agent.github_repo = agent.cfg.github_repo
+    _write_yaml(
+        tmp_path,
+        """
+        github:
+          repo: acme/default
+        agents:
+          - name: a
+            persona: old
+            workspace: /ws/plain
+        """,
+    )
+    calls = []
+
+    async def reject(workspace, repo):
+        calls.append((workspace, repo))
+        return "workspace is not a git repository"
+
+    monkeypatch.setattr(multi_app, "preflight_github_target", reject)
+
+    async def scenario():
+        client = TestClient(
+            TestServer(build_admin_app([agent], gcfg, path))
+        )
+        await client.start_server()
+        try:
+            first = await (await client.post("/reload")).json()
+            agent.sessions["C:1"] = "kept-session"
+            second = await (await client.post("/reload")).json()
+            state = await (await client.get("/state")).json()
+            return first, second, state
+        finally:
+            await client.close()
+
+    first, second, state = asyncio.run(scenario())
+    notice = ["GitHub disabled: workspace is not a git repository"]
+    assert first["ok"] is True
+    assert first["failed"] == {}
+    assert first["applied"]["a"] == ["workspace"]
+    assert first["warnings"] == {"a": notice}
+    assert first["agents"]["a"]["warnings"] == notice
+    assert calls[0] == ("/ws/plain", "acme/default")
+    assert agent.cfg.workspace == "/ws/plain"
+    assert agent.cfg.github_repo == "acme/default"
+    assert agent.github_repo is None
+    # A later reload keeps reminding but does not reset live sessions.
+    assert second["failed"] == {}
+    assert second["warnings"] == {"a": notice}
+    assert agent.sessions == {"C:1": "kept-session"}
     assert state["agents"][0]["config_reload"]["pending"] is None
 
 
@@ -9707,12 +9784,13 @@ def test_failed_new_repo_preflight_does_not_revive_older_pending_snapshot(
     )
     assert second_version > first_version
     assert report["deferred"]["a"] == ["github_repo", "persona"]
-    assert failed["status"] == "failed"
-    assert "latest target rejected" in failed["error"]
+    assert failed["status"] == "applied"
+    assert failed["warnings"] == ["GitHub disabled: latest target rejected"]
     assert retried is None
     assert agent.status_snapshot()["config_reload"]["pending"] is None
     assert agent.cfg.runtime == "claude"
-    assert agent.cfg.persona == "old"
+    assert agent.cfg.persona == "latest-b"
+    assert agent.cfg.github_repo == "acme/latest-b"
     assert agent.github_repo is None
 
 
