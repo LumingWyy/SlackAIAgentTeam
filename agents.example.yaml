@@ -57,6 +57,22 @@ defaults:
 #   orchestrator:
 #     allowed_agents: [dev, reviewer, qa, pm]
 #     description: External multi-agent orchestrator or Cursor/Claude MCP client
+
+# Optional trusted Leader + Member multi-host team sync (DM proxy + #agent-bus + Daily Digest):
+# team:
+#   leaders: [U01LEADER]
+#   members: [U02ALICE, U03BOB]
+#   bus_channel: C0AGENTBUS
+#   allow_team_dm: true
+#   confirm_on_commitment: true
+#   bus_timeout_seconds: 90
+#   daily_digest:
+#     enabled: true
+#     member_time: "18:25"
+#     leader_time: "18:30"
+#     timezone: "Asia/Tokyo"
+#     attach_html: true
+#     write_memory: true
 agents:
 - name: dev
   workspace: ~/workspace/agent-sandbox-dev
@@ -87,6 +103,16 @@ agents:
   reply_language: 中文
   effort: high
   claude_model: opus[1m]
+  # Optional: give dev access to all local agent memories (MEMORY.md, AGREEMENTS.md, digests, ledger),
+  # all installed Claude skills via the Skill tool, and external MCP servers (e.g. Nowledge Mem):
+  # memory_scope: all
+  # skills: all
+  # mcp_servers:
+  #   nowledge-mem:
+  #     type: http
+  #     url: http://127.0.0.1:14242/mcp
+  #     headers:
+  #       APP: SlackAgentTeam
 - name: reviewer
   workspace: ~/workspace/agent-sandbox-reviewer
   persona: 'You are an independent code/design reviewer. Review only: no implementation,

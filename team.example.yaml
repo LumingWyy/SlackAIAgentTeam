@@ -12,6 +12,17 @@ daily_total_tokens: 250000         # optional: per-person daily AI token budget
 # skills: [answer-me-with-html]    # optional: Claude skills the agents may use; every person installs
 #                                  # them on their machine (README: HTML reports in Slack)
 # admins: [U0AAAAAAA]              # optional: who may manage every agent (default: everyone below)
+#
+# Optional: "Don't talk to me, talk to my agents" Leader + Member distributed mode:
+# proxy_agent: true                # adds <key>_proxy on each person's laptop (read-only personal liaison)
+# bus_channel: C0987654321         # shared #agent-bus channel for cross-laptop HANDOFF & DAILY_ROLLUP
+# daily_digest:
+#   enabled: true
+#   member_time: "18:25"           # member proxies send personal DM digest + publish DAILY_ROLLUP
+#   leader_time: "18:30"           # leader proxy folds local + member rollups into team DM digest
+#   timezone: "Asia/Tokyo"
+#   attach_html: true
+#   write_memory: true
 
 # Roles the whole team shares: one agent each, running on one person's machine.
 # pm turns vague requests into assigned issues; dx keeps threads from looping.
@@ -22,17 +33,19 @@ team_agents:
     host: bob
 
 people:
-  - key: alice                     # 1-12 lowercase letters/digits; agents become alice_dev / _rev / _qa
+  - key: alice                     # 1-12 lowercase letters/digits; agents become alice_dev / _rev / _qa (+ _proxy)
     name: Alice                    # optional display name used in the agents' cards
+    # role: leader                 # optional: leader | member (used for DM hierarchy & Leader daily team rollup)
     slack_user_id: U0AAAAAAA       # Alice's own Slack user id (profile > ⋮ > Copy member ID)
     node_id: alice-mac             # a name for Alice's machine, unique in the team
     workspace: ~/workspace/product-x   # Alice's local clone of the repo
     reply_language: English        # optional
     # ids: filled in by `python team_init.py ids team.yaml --person alice --write`
-    #   once Alice's three Slack Apps are installed and their tokens are in her .env
+    #   once Alice's Slack Apps are installed and their tokens are in her .env
 
   - key: bob
     name: Bob
+    # role: member
     slack_user_id: U0BBBBBBB
     node_id: bob-laptop
     workspace: ~/src/product-x

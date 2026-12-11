@@ -744,13 +744,24 @@ def mentions_registered_agent(text: str, agent_user_ids: set[str]) -> bool:
 def parse_command(text: str) -> tuple[str, list[str]] | None:
     """Parse an ops command.
 
-    After strip, if the text starts with ``!status`` / ``!reset`` / ``!roles`` / ``!reminders`` / ``!auto``
+    After strip, if the text starts with a known ``!<cmd>``
     (followed by whitespace or end of line), return
     ``(command name without bang, all IDs from MENTION_RE de-duped in order)``;
     otherwise (unknown ``!xxx``, plain text, non-word-boundary ``!statusx``, etc.) → None.
     """
     stripped = text.strip()
-    for name in ("status", "reset", "roles", "reminders", "auto"):
+    for name in (
+        "status",
+        "reset",
+        "roles",
+        "reminders",
+        "auto",
+        "approve",
+        "reject",
+        "pending",
+        "digest",
+        "sync",
+    ):
         prefix = f"!{name}"
         if stripped == prefix or stripped.startswith(prefix + " "):
             return name, extract_mentions(stripped)
@@ -2672,16 +2683,28 @@ def outbox_safe_name(name: str) -> str:
     return cleaned[:80]
 
 
-def parse_skills(value: object, *, agent: str) -> list[str] | None:
+def parse_skills(value: object, *, agent: str) -> list[str] | str | None:
     """``skills:`` of an agent: the Claude skills to enable for it.
 
-    None (not configured) keeps the CLI's own defaults; an explicit empty
-    list means no skills at all.
+    None (not configured) keeps the CLI's own defaults; ``"all"`` (or
+    ``["all"]`` / ``["*"]``) enables every installed user/project skill via
+    the ``Skill`` tool; an explicit empty list means no skills at all.
     """
     if value is None or value == "":
         return None
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in {"all", "*"}:
+            return "all"
+        raise ValueError(
+            f"agent {agent}: skills must be 'all' or a list of skill names"
+        )
     if not isinstance(value, list):
-        raise ValueError(f"agent {agent}: skills must be a list of skill names")
+        raise ValueError(
+            f"agent {agent}: skills must be 'all' or a list of skill names"
+        )
+    if len(value) == 1 and str(value[0]).strip().lower() in {"all", "*"}:
+        return "all"
     skills: list[str] = []
     for item in value:
         name = str(item).strip()

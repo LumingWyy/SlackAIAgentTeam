@@ -255,6 +255,79 @@ CREATE TABLE IF NOT EXISTS agent_reminders (
 )
 """
 
+# Structured per-interaction ledger for local memory & distributed daily digests.
+_INTERACTION_LEDGER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS interaction_ledger (
+    entry_id       TEXT PRIMARY KEY,
+    agent          TEXT NOT NULL,
+    owner          TEXT NOT NULL DEFAULT '',
+    team_id        TEXT NOT NULL DEFAULT '',
+    channel_id     TEXT NOT NULL,
+    thread_ts      TEXT NOT NULL DEFAULT '',
+    kind           TEXT NOT NULL,
+    counterparty   TEXT NOT NULL DEFAULT '',
+    summary        TEXT NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'info',
+    needs_owner    INTEGER NOT NULL DEFAULT 0,
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    tools_json     TEXT NOT NULL DEFAULT '[]',
+    input_tokens   INTEGER NOT NULL DEFAULT 0,
+    duration_ms    INTEGER NOT NULL DEFAULT 0,
+    date_key       TEXT NOT NULL,
+    created_at     REAL NOT NULL
+)
+"""
+
+_INTERACTION_LEDGER_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_interaction_ledger_agent_date
+ON interaction_ledger (agent, date_key, created_at)
+"""
+
+# Cross-host #agent-bus dispatches correlated back to their origin DM/thread.
+_BUS_CORRELATIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS bus_correlations (
+    correlation_id    TEXT PRIMARY KEY,
+    agent             TEXT NOT NULL,
+    target_agent_id   TEXT NOT NULL,
+    bus_channel_id    TEXT NOT NULL,
+    bus_thread_ts     TEXT NOT NULL DEFAULT '',
+    origin_channel_id TEXT NOT NULL,
+    origin_thread_ts  TEXT NOT NULL DEFAULT '',
+    goal              TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'pending',
+    created_at        REAL NOT NULL,
+    completed_at      REAL NOT NULL DEFAULT 0
+)
+"""
+
+# Pending teammate replies waiting for owner approval in DM.
+_OWNER_APPROVAL_DRAFTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS owner_approval_drafts (
+    draft_id          TEXT PRIMARY KEY,
+    agent             TEXT NOT NULL,
+    owner_user_id     TEXT NOT NULL,
+    requester_user_id TEXT NOT NULL DEFAULT '',
+    target_channel_id TEXT NOT NULL,
+    target_thread_ts  TEXT NOT NULL DEFAULT '',
+    summary           TEXT NOT NULL DEFAULT '',
+    draft_content     TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'pending',
+    created_at        REAL NOT NULL,
+    resolved_at       REAL NOT NULL DEFAULT 0
+)
+"""
+
+# Idempotency watermark so restarts never double-send the same day's digest.
+_DIGEST_RUNS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS digest_runs (
+    agent       TEXT NOT NULL,
+    date_key    TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    ran_at      REAL NOT NULL,
+    PRIMARY KEY (agent, date_key, kind)
+)
+"""
+
 
 class StateStoreLockError(RuntimeError):
     """Raised when another live StateStore already owns the same DB path."""
@@ -329,6 +402,11 @@ class StateStore:
             conn.execute(_AGENT_PAUSE_SCHEMA)
             conn.execute(_STOPPED_THREADS_SCHEMA)
             conn.execute(_AGENT_REMINDERS_SCHEMA)
+            conn.execute(_INTERACTION_LEDGER_SCHEMA)
+            conn.execute(_INTERACTION_LEDGER_INDEX)
+            conn.execute(_BUS_CORRELATIONS_SCHEMA)
+            conn.execute(_OWNER_APPROVAL_DRAFTS_SCHEMA)
+            conn.execute(_DIGEST_RUNS_SCHEMA)
             conn.commit()
             self._conn = conn
             self._harden_file_perms()
@@ -2746,6 +2824,403 @@ class StateStore:
         except sqlite3.Error:
             logger.warning("state store reminder read failed", exc_info=True)
             return []
+
+    def save_ledger_entry(self, entry: Any) -> bool:
+        """Persist one structured InteractionLedgerEntry row."""
+        if self._conn is None:
+            return False
+        return self._exec(
+            "INSERT OR REPLACE INTO interaction_ledger "
+            "(entry_id, agent, owner, team_id, channel_id, thread_ts, kind, "
+            "counterparty, summary, status, needs_owner, artifacts_json, "
+            "tools_json, input_tokens, duration_ms, date_key, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(entry.entry_id),
+                str(entry.agent),
+                str(entry.owner or ""),
+                str(entry.team_id or ""),
+                str(entry.channel_id),
+                str(entry.thread_ts or ""),
+                str(entry.kind),
+                str(entry.counterparty or ""),
+                str(entry.summary),
+                str(entry.status or "info"),
+                1 if getattr(entry, "needs_owner", False) else 0,
+                json.dumps(list(getattr(entry, "artifacts", ()) or ())),
+                json.dumps(list(getattr(entry, "tools_used", ()) or ())),
+                int(getattr(entry, "input_tokens", 0) or 0),
+                int(getattr(entry, "duration_ms", 0) or 0),
+                str(entry.date_key),
+                float(getattr(entry, "created_at", 0.0) or time.time()),
+            ),
+        )
+
+    def list_ledger_entries(
+        self,
+        *,
+        agent: str | None = None,
+        date_key: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if agent is not None:
+            clauses.append("agent=?")
+            params.append(str(agent))
+        if date_key is not None:
+            clauses.append("date_key=?")
+            params.append(str(date_key))
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(max(1, int(limit)))
+        try:
+            rows = self._conn.execute(
+                "SELECT entry_id, agent, owner, team_id, channel_id, thread_ts, "
+                "kind, counterparty, summary, status, needs_owner, "
+                "artifacts_json, tools_json, input_tokens, duration_ms, "
+                "date_key, created_at "
+                f"FROM interaction_ledger {where}"
+                "ORDER BY created_at ASC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        except sqlite3.Error:
+            logger.warning("state store ledger read failed", exc_info=True)
+            return []
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["needs_owner"] = bool(item.get("needs_owner"))
+            try:
+                item["artifacts"] = json.loads(item.pop("artifacts_json", "[]"))
+            except Exception:
+                item["artifacts"] = []
+            try:
+                item["tools_used"] = json.loads(item.pop("tools_json", "[]"))
+            except Exception:
+                item["tools_used"] = []
+            results.append(item)
+        return results
+
+    def sweep_ledger_entries(self, *, max_age_seconds: float = 30 * 86400) -> bool:
+        if self._conn is None:
+            return False
+        cutoff = time.time() - max(60.0, float(max_age_seconds))
+        return self._exec(
+            "DELETE FROM interaction_ledger WHERE created_at < ?",
+            (cutoff,),
+        )
+
+    def save_bus_correlation(self, corr: Any) -> bool:
+        if self._conn is None:
+            return False
+        return self._exec(
+            "INSERT OR REPLACE INTO bus_correlations "
+            "(correlation_id, agent, target_agent_id, bus_channel_id, "
+            "bus_thread_ts, origin_channel_id, origin_thread_ts, goal, "
+            "status, created_at, completed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(corr.correlation_id),
+                str(corr.agent),
+                str(corr.target_agent_id),
+                str(corr.bus_channel_id),
+                str(corr.bus_thread_ts or ""),
+                str(corr.origin_channel_id),
+                str(corr.origin_thread_ts or ""),
+                str(corr.goal or ""),
+                str(corr.status or "pending"),
+                float(getattr(corr, "created_at", 0.0) or time.time()),
+                float(getattr(corr, "completed_at", 0.0) or 0.0),
+            ),
+        )
+
+    def get_bus_correlation(self, correlation_id: str) -> dict[str, Any] | None:
+        if self._conn is None:
+            return None
+        try:
+            row = self._conn.execute(
+                "SELECT correlation_id, agent, target_agent_id, bus_channel_id, "
+                "bus_thread_ts, origin_channel_id, origin_thread_ts, goal, "
+                "status, created_at, completed_at "
+                "FROM bus_correlations WHERE correlation_id=?",
+                (str(correlation_id),),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        except sqlite3.Error:
+            logger.warning("state store bus correlation read failed", exc_info=True)
+            return None
+
+    def list_pending_bus_correlations(
+        self, *, agent: str | None = None
+    ) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        try:
+            if agent is not None:
+                rows = self._conn.execute(
+                    "SELECT correlation_id, agent, target_agent_id, bus_channel_id, "
+                    "bus_thread_ts, origin_channel_id, origin_thread_ts, goal, "
+                    "status, created_at, completed_at "
+                    "FROM bus_correlations WHERE agent=? AND status IN ('pending','timed_out') "
+                    "ORDER BY created_at ASC",
+                    (str(agent),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT correlation_id, agent, target_agent_id, bus_channel_id, "
+                    "bus_thread_ts, origin_channel_id, origin_thread_ts, goal, "
+                    "status, created_at, completed_at "
+                    "FROM bus_correlations WHERE status IN ('pending','timed_out') "
+                    "ORDER BY created_at ASC"
+                ).fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error:
+            logger.warning("state store bus correlations list failed", exc_info=True)
+            return []
+
+    def update_bus_correlation_status(
+        self,
+        correlation_id: str,
+        *,
+        status: str,
+        completed_at: float | None = None,
+    ) -> bool:
+        if self._conn is None:
+            return False
+        ts = float(completed_at) if completed_at is not None else (
+            time.time() if status == "completed" else 0.0
+        )
+        return self._exec(
+            "UPDATE bus_correlations SET status=?, completed_at=? "
+            "WHERE correlation_id=?",
+            (str(status), ts, str(correlation_id)),
+        )
+
+    def save_owner_approval_draft(self, draft: Any) -> bool:
+        if self._conn is None:
+            return False
+        return self._exec(
+            "INSERT OR REPLACE INTO owner_approval_drafts "
+            "(draft_id, agent, owner_user_id, requester_user_id, "
+            "target_channel_id, target_thread_ts, summary, draft_content, "
+            "status, created_at, resolved_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(draft.draft_id),
+                str(draft.agent),
+                str(draft.owner_user_id),
+                str(draft.requester_user_id or ""),
+                str(draft.target_channel_id),
+                str(draft.target_thread_ts or ""),
+                str(draft.summary or ""),
+                str(draft.draft_content),
+                str(draft.status or "pending"),
+                float(getattr(draft, "created_at", 0.0) or time.time()),
+                float(getattr(draft, "resolved_at", 0.0) or 0.0),
+            ),
+        )
+
+    def get_owner_approval_draft(self, draft_id: str) -> dict[str, Any] | None:
+        if self._conn is None:
+            return None
+        try:
+            row = self._conn.execute(
+                "SELECT draft_id, agent, owner_user_id, requester_user_id, "
+                "target_channel_id, target_thread_ts, summary, draft_content, "
+                "status, created_at, resolved_at "
+                "FROM owner_approval_drafts WHERE draft_id=?",
+                (str(draft_id),),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        except sqlite3.Error:
+            logger.warning("state store approval draft read failed", exc_info=True)
+            return None
+
+    def list_pending_owner_approval_drafts(
+        self, *, agent: str | None = None, owner_user_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        clauses = ["status='pending'"]
+        params: list[Any] = []
+        if agent is not None:
+            clauses.append("agent=?")
+            params.append(str(agent))
+        if owner_user_id is not None:
+            clauses.append("owner_user_id=?")
+            params.append(str(owner_user_id))
+        try:
+            rows = self._conn.execute(
+                "SELECT draft_id, agent, owner_user_id, requester_user_id, "
+                "target_channel_id, target_thread_ts, summary, draft_content, "
+                "status, created_at, resolved_at "
+                f"FROM owner_approval_drafts WHERE {' AND '.join(clauses)} "
+                "ORDER BY created_at ASC",
+                tuple(params),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error:
+            logger.warning("state store approval drafts list failed", exc_info=True)
+            return []
+
+    def resolve_owner_approval_draft(
+        self,
+        draft_id: str,
+        *,
+        status: str,
+        resolved_at: float | None = None,
+    ) -> bool:
+        if self._conn is None:
+            return False
+        ts = float(resolved_at if resolved_at is not None else time.time())
+        return self._exec(
+            "UPDATE owner_approval_drafts SET status=?, resolved_at=? "
+            "WHERE draft_id=? AND status='pending'",
+            (str(status), ts, str(draft_id)),
+        )
+
+    def mark_digest_run(
+        self, agent: str, date_key: str, kind: str, *, ran_at: float | None = None
+    ) -> bool:
+        if self._conn is None:
+            return False
+        return self._exec(
+            "INSERT OR REPLACE INTO digest_runs (agent, date_key, kind, ran_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                str(agent),
+                str(date_key),
+                str(kind),
+                float(ran_at if ran_at is not None else time.time()),
+            ),
+        )
+
+    def has_digest_run(self, agent: str, date_key: str, kind: str) -> bool:
+        if self._conn is None:
+            return False
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM digest_runs WHERE agent=? AND date_key=? AND kind=?",
+                (str(agent), str(date_key), str(kind)),
+            ).fetchone()
+            return row is not None
+        except sqlite3.Error:
+            return False
+
+    def list_historical_digest_rows(
+        self,
+        date_key: str,
+        *,
+        tz_name: str = "Asia/Tokyo",
+        agent: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read ``transcript_messages`` + ``thread_state`` for one local date.
+
+        Used as a read-only fallback when ``interaction_ledger`` has no rows
+        for a historical date (for example conversations that occurred before
+        ``daily_digest`` ledger capture was enabled).
+        """
+        if self._conn is None:
+            return []
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = timezone.utc
+        try:
+            rows = self._conn.execute(
+                "SELECT team_id, channel_id, thread_ts, message_ts, user_id, "
+                "bot_id, text, updated_at "
+                "FROM transcript_messages WHERE tombstone=0 "
+                "ORDER BY message_ts ASC"
+            ).fetchall()
+        except sqlite3.Error:
+            return []
+
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in rows:
+            raw_ts = 0.0
+            for candidate in (row["message_ts"], row["updated_at"]):
+                try:
+                    val = float(candidate or 0.0)
+                    if val > 0:
+                        raw_ts = val
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if raw_ts <= 0:
+                continue
+            local_day = datetime.fromtimestamp(raw_ts, tz=tz).strftime("%Y-%m-%d")
+            if local_day != date_key:
+                continue
+            key = (str(row["channel_id"]), str(row["thread_ts"]))
+            grouped.setdefault(key, []).append(
+                {
+                    "team_id": str(row["team_id"] or ""),
+                    "channel_id": key[0],
+                    "thread_ts": key[1],
+                    "message_ts": str(row["message_ts"] or ""),
+                    "user_id": str(row["user_id"] or ""),
+                    "bot_id": str(row["bot_id"] or ""),
+                    "text": str(row["text"] or ""),
+                    "ts": raw_ts,
+                }
+            )
+        if not grouped:
+            return []
+
+        # Attach persisted thread summaries & token stats when available
+        summaries_by_key: dict[str, dict[str, Any]] = {}
+        try:
+            if agent is not None:
+                ts_rows = self._conn.execute(
+                    "SELECT agent, thread_key, summary, input_tokens, num_turns "
+                    "FROM thread_state WHERE agent=?",
+                    (str(agent),),
+                ).fetchall()
+            else:
+                ts_rows = self._conn.execute(
+                    "SELECT agent, thread_key, summary, input_tokens, num_turns "
+                    "FROM thread_state"
+                ).fetchall()
+            for tr in ts_rows:
+                tk = str(tr["thread_key"] or "")
+                prev = summaries_by_key.get(tk)
+                if prev is None or len(str(tr["summary"] or "")) >= len(
+                    str(prev.get("summary") or "")
+                ):
+                    summaries_by_key[tk] = {
+                        "agent": str(tr["agent"] or ""),
+                        "summary": str(tr["summary"] or ""),
+                        "input_tokens": int(tr["input_tokens"] or 0),
+                        "num_turns": int(tr["num_turns"] or 0),
+                    }
+        except sqlite3.Error:
+            pass
+
+        result: list[dict[str, Any]] = []
+        for (channel_id, thread_ts), msgs in sorted(
+            grouped.items(), key=lambda kv: kv[1][0]["ts"]
+        ):
+            tk = f"{channel_id}:{thread_ts}"
+            ts_meta = summaries_by_key.get(tk) or {}
+            result.append(
+                {
+                    "team_id": msgs[0]["team_id"],
+                    "channel_id": channel_id,
+                    "thread_ts": thread_ts,
+                    "messages": msgs,
+                    "thread_summary": str(ts_meta.get("summary") or ""),
+                    "input_tokens": int(ts_meta.get("input_tokens") or 0),
+                    "agent": str(ts_meta.get("agent") or agent or ""),
+                    "created_at": msgs[0]["ts"],
+                }
+            )
+        return result
 
     def close(self) -> None:
         if self._conn is not None:

@@ -43,7 +43,7 @@ class AgentConfig:
     openai_api_key: str = field(default="", repr=False)
     reply_language: str = "日本語"
     effort: str = ""
-    skills: list[str] | None = None
+    skills: list[str] | str | None = None
     card: str = ""
     owner: str = ""
     owner_user_id: str = ""
@@ -60,6 +60,10 @@ class AgentConfig:
         default_factory=dict
     )
     required_inputs: list[str] = field(default_factory=list)
+    team_role: str = ""
+    proxy: bool = False
+    memory_scope: str = "own"
+    mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if (
@@ -102,7 +106,7 @@ class ExecutionConfig:
     openai_api_key: str = field(repr=False)
     reply_language: str
     effort: str
-    skills: tuple[str, ...] | None
+    skills: tuple[str, ...] | str | None
     card: str
     owner: str
     owner_user_id: str
@@ -120,6 +124,13 @@ class ExecutionConfig:
         hash=False,
     )
     required_inputs: tuple[str, ...] = ()
+    team_role: str = ""
+    proxy: bool = False
+    memory_scope: str = "own"
+    mcp_servers: dict[str, dict[str, Any]] = field(
+        default_factory=dict,
+        hash=False,
+    )
 
     @classmethod
     def from_agent_config(cls, config: AgentConfig) -> ExecutionConfig:
@@ -151,7 +162,13 @@ class ExecutionConfig:
             openai_api_key=config.openai_api_key,
             reply_language=config.reply_language,
             effort=config.effort,
-            skills=tuple(config.skills) if config.skills is not None else None,
+            skills=(
+                "all"
+                if config.skills == "all"
+                else (
+                    tuple(config.skills) if config.skills is not None else None
+                )
+            ),
             card=config.card,
             owner=config.owner,
             owner_user_id=config.owner_user_id,
@@ -169,6 +186,12 @@ class ExecutionConfig:
             auto_routing_tiers=copy.deepcopy(config.auto_routing_tiers),
             required_inputs=tuple(
                 getattr(config, "required_inputs", ()) or ()
+            ),
+            team_role=str(getattr(config, "team_role", "") or ""),
+            proxy=bool(getattr(config, "proxy", False)),
+            memory_scope=str(getattr(config, "memory_scope", "own") or "own"),
+            mcp_servers=copy.deepcopy(
+                getattr(config, "mcp_servers", None) or {}
             ),
         )
 
@@ -206,10 +229,42 @@ class LogicalAgentConfig:
     node_id: str
     card: str
     local: bool
+    team_role: str = ""
+    proxy: bool = False
 
     @property
     def owner(self) -> str:
         return self.owner_user_id
+
+
+@dataclass(frozen=True)
+class DailyDigestConfig:
+    """Per-node daily digest & #agent-bus rollup schedule."""
+
+    enabled: bool = False
+    recipient_user_id: str = ""
+    member_time: str = "18:25"
+    leader_time: str = "18:30"
+    timezone: str = "Asia/Tokyo"
+    attach_html: bool = True
+    write_memory: bool = True
+
+
+@dataclass(frozen=True)
+class TeamSyncConfig:
+    """Trusted Leader + Member multi-host team coordination policy."""
+
+    leaders: frozenset[str] = frozenset()
+    members: frozenset[str] = frozenset()
+    bus_channel: str = ""
+    allow_team_dm: bool = False
+    confirm_on_commitment: bool = True
+    bus_timeout_seconds: int = 90
+    daily_digest: DailyDigestConfig = field(default_factory=DailyDigestConfig)
+
+    @property
+    def all_human_ids(self) -> frozenset[str]:
+        return self.leaders | self.members
 
 
 @dataclass
@@ -249,6 +304,7 @@ class GlobalConfig:
     worktree_root: str = ""
     worktree_base_ref: str = ""
     worktree_max_per_repo: int = 0
+    team_sync: TeamSyncConfig = field(default_factory=TeamSyncConfig)
 
 
 @dataclass
@@ -278,6 +334,8 @@ class Roster:
         node_id: str = "",
         card: str = "",
         local: bool = False,
+        team_role: str = "",
+        proxy: bool = False,
     ) -> None:
         previous = self._by_name.get(name)
         if previous is not None:
@@ -289,6 +347,8 @@ class Roster:
             node_id = node_id or previous.node_id
             card = card or previous.card
             local = local or previous.local
+            team_role = team_role or previous.team_role
+            proxy = proxy or previous.proxy
         item = LogicalAgentConfig(
             name=name,
             slack_user_id=user_id,
@@ -297,6 +357,8 @@ class Roster:
             node_id=node_id,
             card=card,
             local=local,
+            team_role=team_role,
+            proxy=proxy,
         )
         self._by_name[name] = item
         if bot_id:
@@ -375,6 +437,25 @@ class Roster:
     def owner_of(self, name: str) -> str:
         item = self._by_name.get(name)
         return item.owner_user_id if item else ""
+
+    def team_role_of(self, name: str) -> str:
+        item = self._by_name.get(name)
+        return item.team_role if item else ""
+
+    def is_proxy(self, name: str) -> bool:
+        item = self._by_name.get(name)
+        return bool(item.proxy) if item else False
+
+    def proxy_names(self, *, team_role: str | None = None) -> list[str]:
+        return [
+            name
+            for name, item in self._by_name.items()
+            if item.proxy
+            and (team_role is None or item.team_role == team_role)
+        ]
+
+    def entries(self) -> list[LogicalAgentConfig]:
+        return list(self._by_name.values())
 
     def names(self) -> set[str]:
         return set(self._by_name)

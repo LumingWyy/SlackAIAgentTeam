@@ -23,8 +23,10 @@ from multi_core import (
 from slack_agent_team.config.models import (
     AgentConfig,
     CredentialFreeConfig,
+    DailyDigestConfig,
     GlobalConfig,
     LogicalAgentConfig,
+    TeamSyncConfig,
 )
 from slack_agent_team.gateway.auth import ExternalCallerPolicy
 from slack_agent_team.runtime.adaptive_router import (
@@ -54,6 +56,7 @@ _ROSTER_TOP_LEVEL_KEYS = {
     "admins",
     "projects",
     "quotas",
+    "team",
     "agents",
 }
 _ROSTER_AGENT_KEYS = {
@@ -64,6 +67,8 @@ _ROSTER_AGENT_KEYS = {
     "node_id",
     "card",
     "persona",
+    "team_role",
+    "proxy",
 }
 _ROSTER_IDENTITY_ALIASES = {
     "owner": ("owner", "owner_user_id", "owner_slack_user_id"),
@@ -179,6 +184,14 @@ def _validate_roster(raw: dict[str, Any]) -> list[dict[str, Any]]:
             if value in seen:
                 raise RuntimeError(f"duplicate roster {field_name}: {value}")
             seen.add(value)
+        team_role = str(raw_entry.get("team_role") or "").strip().lower()
+        if team_role not in {"", "leader", "member"}:
+            raise RuntimeError(
+                f"roster agent {name}: team_role must be leader or member"
+            )
+        proxy_raw = raw_entry.get("proxy", False)
+        if not isinstance(proxy_raw, bool):
+            raise RuntimeError(f"roster agent {name}: proxy must be a boolean")
         normalized.append(
             {
                 "name": name,
@@ -188,6 +201,8 @@ def _validate_roster(raw: dict[str, Any]) -> list[dict[str, Any]]:
                 "node_id": node_id,
                 "card": str(raw_entry.get("card") or "").strip(),
                 "persona": str(raw_entry.get("persona") or "").strip(),
+                "team_role": team_role,
+                "proxy": proxy_raw,
             }
         )
     owner_nodes: dict[str, set[str]] = {}
@@ -239,7 +254,7 @@ def _merge_separate_roster(
 
     merged = copy.deepcopy(local_raw)
     merged.pop("roster", None)
-    for shared_key in ("access", "admins", "projects", "quotas"):
+    for shared_key in ("access", "admins", "projects", "quotas", "team"):
         if shared_key not in roster_raw:
             continue
         if (
@@ -267,6 +282,10 @@ def _merge_separate_roster(
             entry["slack_bot_id"] = roster_entry["slack_bot_id"]
             entry["node_id"] = roster_entry["node_id"]
             entry["card"] = roster_entry["card"]
+            if roster_entry.get("team_role"):
+                entry["team_role"] = roster_entry["team_role"]
+            if roster_entry.get("proxy"):
+                entry["proxy"] = True
             entry["local"] = True
         merged_agents.append(entry)
     merged["agents"] = merged_agents
@@ -408,6 +427,144 @@ def _parse_owner_quotas(
             + ", ".join(too_large)
         )
     return limits, reservations
+
+
+_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def _parse_team_sync_config(raw_team: Any) -> TeamSyncConfig:
+    if raw_team is None:
+        return TeamSyncConfig()
+    if not isinstance(raw_team, dict):
+        raise RuntimeError("team must be a mapping")
+    unknown = sorted(
+        set(raw_team)
+        - {
+            "leaders",
+            "members",
+            "bus_channel",
+            "allow_team_dm",
+            "confirm_on_commitment",
+            "bus_timeout_seconds",
+            "daily_digest",
+        }
+    )
+    if unknown:
+        raise RuntimeError(
+            "team contains unsupported fields: " + ", ".join(unknown)
+        )
+    leaders = _string_set(raw_team.get("leaders"), field_name="team.leaders")
+    for uid in leaders:
+        require_slack_human_id(uid, field_name="team.leaders")
+    members = _string_set(raw_team.get("members"), field_name="team.members")
+    for uid in members:
+        require_slack_human_id(uid, field_name="team.members")
+    bus_channel = str(raw_team.get("bus_channel") or "").strip()
+    if bus_channel and not re.fullmatch(r"[CG][A-Z0-9]{6,}", bus_channel):
+        raise RuntimeError(
+            f"team.bus_channel must be a Slack channel id (got: {bus_channel!r})"
+        )
+    if "allow_team_dm" in raw_team:
+        if not isinstance(raw_team["allow_team_dm"], bool):
+            raise RuntimeError("team.allow_team_dm must be a boolean")
+        allow_team_dm = raw_team["allow_team_dm"]
+    else:
+        allow_team_dm = bool(leaders or members or bus_channel)
+
+    confirm_raw = raw_team.get("confirm_on_commitment", True)
+    if not isinstance(confirm_raw, bool):
+        raise RuntimeError("team.confirm_on_commitment must be a boolean")
+
+    timeout_raw = raw_team.get("bus_timeout_seconds", 90)
+    if (
+        isinstance(timeout_raw, bool)
+        or not isinstance(timeout_raw, int)
+        or not (5 <= timeout_raw <= 600)
+    ):
+        raise RuntimeError(
+            "team.bus_timeout_seconds must be an integer between 5 and 600"
+        )
+
+    raw_digest = raw_team.get("daily_digest")
+    if raw_digest is None:
+        digest_cfg = DailyDigestConfig()
+    else:
+        if not isinstance(raw_digest, dict):
+            raise RuntimeError("team.daily_digest must be a mapping")
+        unknown_digest = sorted(
+            set(raw_digest)
+            - {
+                "enabled",
+                "recipient_user_id",
+                "member_time",
+                "leader_time",
+                "timezone",
+                "attach_html",
+                "write_memory",
+            }
+        )
+        if unknown_digest:
+            raise RuntimeError(
+                "team.daily_digest contains unsupported fields: "
+                + ", ".join(unknown_digest)
+            )
+        enabled = raw_digest.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise RuntimeError("team.daily_digest.enabled must be a boolean")
+        recipient_user_id = str(
+            raw_digest.get("recipient_user_id") or ""
+        ).strip()
+        if recipient_user_id:
+            require_slack_human_id(
+                recipient_user_id,
+                field_name="team.daily_digest.recipient_user_id",
+            )
+        member_time = str(raw_digest.get("member_time") or "18:25").strip()
+        leader_time = str(raw_digest.get("leader_time") or "18:30").strip()
+        for label, val in (
+            ("member_time", member_time),
+            ("leader_time", leader_time),
+        ):
+            if not _HHMM_RE.fullmatch(val):
+                raise RuntimeError(
+                    f"team.daily_digest.{label} must be HH:MM (got: {val!r})"
+                )
+        tz_name = str(raw_digest.get("timezone") or "Asia/Tokyo").strip()
+        try:
+            from zoneinfo import ZoneInfo
+
+            ZoneInfo(tz_name)
+        except Exception as exc:
+            raise RuntimeError(
+                f"team.daily_digest.timezone is invalid: {tz_name!r}"
+            ) from exc
+        attach_html = raw_digest.get("attach_html", True)
+        write_memory = raw_digest.get("write_memory", True)
+        if not isinstance(attach_html, bool) or not isinstance(
+            write_memory, bool
+        ):
+            raise RuntimeError(
+                "team.daily_digest.attach_html and write_memory must be booleans"
+            )
+        digest_cfg = DailyDigestConfig(
+            enabled=enabled,
+            recipient_user_id=recipient_user_id,
+            member_time=member_time,
+            leader_time=leader_time,
+            timezone=tz_name,
+            attach_html=attach_html,
+            write_memory=write_memory,
+        )
+
+    return TeamSyncConfig(
+        leaders=leaders,
+        members=members,
+        bus_channel=bus_channel,
+        allow_team_dm=allow_team_dm,
+        confirm_on_commitment=confirm_raw,
+        bus_timeout_seconds=timeout_raw,
+        daily_digest=digest_cfg,
+    )
 
 
 def _parse_worktree_globals(raw: dict[str, Any]) -> tuple[str, str, int]:
@@ -645,6 +802,7 @@ def parse_global_config(raw: dict[str, Any]) -> GlobalConfig:
         worktree_base_ref,
         worktree_max_per_repo,
     ) = _parse_worktree_globals(raw)
+    team_sync = _parse_team_sync_config(raw.get("team"))
 
     return GlobalConfig(
         max_agent_rounds=max_agent_rounds,
@@ -666,6 +824,7 @@ def parse_global_config(raw: dict[str, Any]) -> GlobalConfig:
         worktree_root=worktree_root,
         worktree_base_ref=worktree_base_ref,
         worktree_max_per_repo=worktree_max_per_repo,
+        team_sync=team_sync,
     )
 
 
@@ -682,6 +841,79 @@ def _warn_card_length(name: str, card: str) -> None:
             n_chars,
             n_lines,
         )
+
+
+_MCP_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _parse_mcp_servers(
+    raw_mcp: Any, *, agent_name: str
+) -> dict[str, dict[str, Any]]:
+    if raw_mcp is None:
+        return {}
+    if not isinstance(raw_mcp, dict):
+        raise RuntimeError(f"agent {agent_name}: mcp_servers must be a mapping")
+    normalized: dict[str, dict[str, Any]] = {}
+    for raw_key, body in raw_mcp.items():
+        server_name = str(raw_key or "").strip()
+        if not _MCP_SERVER_NAME_RE.fullmatch(server_name):
+            raise RuntimeError(
+                f"agent {agent_name}: invalid mcp_servers name {raw_key!r}"
+            )
+        if not isinstance(body, dict):
+            raise RuntimeError(
+                f"agent {agent_name}: mcp_servers.{server_name} must be a mapping"
+            )
+        raw_type = str(body.get("type") or "").strip().lower()
+        if not raw_type:
+            raw_type = "http" if body.get("url") else "stdio"
+        if raw_type not in {"http", "sse", "stdio"}:
+            raise RuntimeError(
+                f"agent {agent_name}: mcp_servers.{server_name}.type must be "
+                f"http, sse, or stdio (got: {raw_type!r})"
+            )
+        if raw_type in {"http", "sse"}:
+            url = str(body.get("url") or "").strip()
+            if not url or not url.startswith(("http://", "https://")):
+                raise RuntimeError(
+                    f"agent {agent_name}: mcp_servers.{server_name}.url must "
+                    "start with http:// or https://"
+                )
+            spec: dict[str, Any] = {"type": raw_type, "url": url}
+            raw_headers = body.get("headers")
+            if raw_headers is not None:
+                if not isinstance(raw_headers, dict):
+                    raise RuntimeError(
+                        f"agent {agent_name}: mcp_servers.{server_name}.headers "
+                        "must be a mapping"
+                    )
+                spec["headers"] = {
+                    str(k): str(v) for k, v in raw_headers.items() if str(k).strip()
+                }
+            normalized[server_name] = spec
+        else:
+            command = str(body.get("command") or "").strip()
+            if not command:
+                raise RuntimeError(
+                    f"agent {agent_name}: mcp_servers.{server_name}.command is required"
+                )
+            spec = {"type": "stdio", "command": command}
+            raw_args = body.get("args")
+            if raw_args is not None:
+                if not isinstance(raw_args, list):
+                    raise RuntimeError(
+                        f"agent {agent_name}: mcp_servers.{server_name}.args must be a list"
+                    )
+                spec["args"] = [str(a) for a in raw_args]
+            raw_env = body.get("env")
+            if raw_env is not None:
+                if not isinstance(raw_env, dict):
+                    raise RuntimeError(
+                        f"agent {agent_name}: mcp_servers.{server_name}.env must be a mapping"
+                    )
+                spec["env"] = {str(k): str(v) for k, v in raw_env.items()}
+            normalized[server_name] = spec
+    return normalized
 
 
 def parse_agent_fields(
@@ -1003,6 +1235,31 @@ def parse_agent_fields(
             owner_user_id, field_name=f"agent {name} owner"
         )
 
+    memory_scope = str(
+        entry.get("memory_scope")
+        if "memory_scope" in entry
+        else defaults.get("memory_scope", "own")
+    ).strip().lower()
+    if memory_scope not in {"own", "all"}:
+        raise RuntimeError(
+            f"agent {name}: memory_scope must be own or all (got: {memory_scope!r})"
+        )
+    default_mcp = _parse_mcp_servers(
+        defaults.get("mcp_servers"), agent_name=f"defaults({name})"
+    )
+    agent_mcp = _parse_mcp_servers(
+        entry.get("mcp_servers"), agent_name=name
+    )
+    mcp_servers = {**default_mcp, **agent_mcp}
+    team_role = str(entry.get("team_role") or "").strip().lower()
+    if team_role not in {"", "leader", "member"}:
+        raise RuntimeError(
+            f"agent {name}: team_role must be leader or member (got: {team_role!r})"
+        )
+    proxy_raw = entry.get("proxy", False)
+    if not isinstance(proxy_raw, bool):
+        raise RuntimeError(f"agent {name}: proxy must be a boolean")
+
     return {
         "name": name,
         "optional": bool(entry.get("optional", False)),
@@ -1046,6 +1303,10 @@ def parse_agent_fields(
         "configured_bot_id": str(
             entry.get("slack_bot_id") or entry.get("bot_id") or ""
         ).strip(),
+        "team_role": team_role,
+        "proxy": proxy_raw,
+        "memory_scope": memory_scope,
+        "mcp_servers": mcp_servers,
     }
 
 
@@ -1126,6 +1387,13 @@ def parse_credential_free_config(
             raise RuntimeError(
                 f"remote agent {name} requires slack_user_id and slack_bot_id"
             )
+        resolved_team_role = fields["team_role"]
+        if not resolved_team_role and fields["owner_user_id"]:
+            if fields["owner_user_id"] in global_config.team_sync.leaders:
+                resolved_team_role = "leader"
+            elif fields["owner_user_id"] in global_config.team_sync.members:
+                resolved_team_role = "member"
+            fields["team_role"] = resolved_team_role
         logical_agents.append(
             LogicalAgentConfig(
                 name=name,
@@ -1135,6 +1403,8 @@ def parse_credential_free_config(
                 node_id=fields["node_id"],
                 card=effective_card(fields["persona"], fields["card"]),
                 local=is_local,
+                team_role=resolved_team_role,
+                proxy=bool(fields["proxy"]),
             )
         )
 
@@ -1417,6 +1687,8 @@ def load_agents_config(
             node_id=item.node_id,
             card=item.card,
             local=actual_local.get(item.name, False),
+            team_role=item.team_role,
+            proxy=item.proxy,
         )
         for item in gcfg.logical_agents
     ]

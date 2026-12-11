@@ -59,6 +59,8 @@ class TeamError(ValueError):
 
 
 def agent_name(key: str, role: str) -> str:
+    if role == "proxy":
+        return f"{key}_proxy"
     return f"{key}_{ROLES[role][0]}"
 
 
@@ -113,6 +115,14 @@ def validate_team(team: dict[str, Any]) -> None:
         nodes.add(node)
         if not str(person.get("workspace") or "").strip():
             raise TeamError(f"{key}: workspace (their local clone of the repo) is required")
+        p_role = str(person.get("role") or "").strip().lower()
+        if p_role not in {"", "leader", "member"}:
+            raise TeamError(f"{key}: role must be leader or member")
+    bus_ch = str(team.get("bus_channel") or "").strip()
+    if bus_ch and not _CHANNEL_RE.fullmatch(bus_ch):
+        raise TeamError("bus_channel must be a Slack channel id like C0123456789")
+    if "proxy_agent" in team and not isinstance(team["proxy_agent"], bool):
+        raise TeamError("proxy_agent must be a boolean")
     admins = team.get("admins")
     if admins is not None and (
         not isinstance(admins, list)
@@ -149,8 +159,31 @@ def team_agents(team: dict[str, Any]) -> list[dict[str, Any]]:
     return [dict(entry) for entry in team.get("team_agents") or []]
 
 
+def _proxy_persona(person: dict[str, Any], team_role: str) -> str:
+    label = _person_label(person)
+    if team_role == "leader":
+        return (
+            f"You are {label}'s Leader Proxy Agent (Chief of Staff). "
+            "In 1:1 DM with your owner (Leader), act as their command console: dispatch cross-node "
+            "queries/tasks to member proxies via BUS_DISPATCH over #agent-bus, track progress, and "
+            "summarize decisions. When team members DM you, answer architecture/priority questions "
+            "from local memory & docs directly; emit OWNER_CONFIRM whenever a new priority trade-off "
+            "or binding commitment needs the Leader's explicit sign-off. Record agreements, tasks, "
+            "and escalations with LEDGER lines."
+        )
+    return (
+        f"You are {label}'s personal Proxy Agent. You protect {label}'s focus while keeping the team "
+        "in sync. Answer teammates' and the Leader's questions from local workspace, git status, and "
+        "MEMORY.md; accept tasks from the Leader and delegate local coding work to "
+        f"{agent_name(person['key'], 'dev')}. Whenever someone asks {label} for a deadline "
+        "commitment, scope change, or decision requiring personal approval, emit OWNER_CONFIRM "
+        "instead of promising unilaterally. Record agreements, tasks, and blockers with LEDGER lines."
+    )
+
+
 def hosted(team: dict[str, Any], person: dict[str, Any]) -> list[dict[str, Any]]:
     """Every agent that runs on this person's machine, in a stable order."""
+    p_role = str(person.get("role") or "").strip().lower()
     agents = [
         {
             "name": agent_name(person["key"], role),
@@ -158,9 +191,26 @@ def hosted(team: dict[str, Any], person: dict[str, Any]) -> list[dict[str, Any]]
             "runtime": str((person.get("runtime") or {}).get(role) or runtime),
             "ids": (person.get("ids") or {}).get(role) or {},
             "card": _card(person, role),
+            "team_role": p_role,
+            "proxy": False,
         }
         for role, (_suffix, persona, runtime) in ROLES.items()
     ]
+    if bool(team.get("proxy_agent")):
+        resolved_role = p_role or "member"
+        agents.append(
+            {
+                "name": agent_name(person["key"], "proxy"),
+                "persona": "proxy",
+                "custom_persona": _proxy_persona(person, resolved_role),
+                "allowed_tools": ["Read", "Glob", "Grep"],
+                "runtime": str((person.get("runtime") or {}).get("proxy") or "claude"),
+                "ids": (person.get("ids") or {}).get("proxy") or {},
+                "card": _card(person, "proxy"),
+                "team_role": resolved_role,
+                "proxy": True,
+            }
+        )
     for entry in team_agents(team):
         if entry["host"] != person["key"]:
             continue
@@ -172,6 +222,8 @@ def hosted(team: dict[str, Any], person: dict[str, Any]) -> list[dict[str, Any]]
                 "runtime": str(entry.get("runtime") or runtime),
                 "ids": entry.get("ids") or {},
                 "card": _TEAM_CARDS[entry["role"]],
+                "team_role": p_role,
+                "proxy": False,
             }
         )
     return agents
@@ -195,6 +247,17 @@ def missing_ids(team: dict[str, Any]) -> list[str]:
 def _card(person: dict[str, Any], role: str) -> str:
     """Who each agent is and who it hands to: the team list routes by these."""
     label = _person_label(person)
+    if role == "proxy":
+        p_role = str(person.get("role") or "member").strip().lower()
+        if p_role == "leader":
+            return (
+                f"{label}'s Leader proxy. Answers team priority/architecture questions from "
+                f"{label}'s context, dispatches tasks across #agent-bus, and produces the daily team digest."
+            )
+        return (
+            f"{label}'s personal proxy. Shares {label}'s local progress & context, takes tasks from "
+            "the Leader, escalates commitments for confirmation, and publishes daily rollups."
+        )
     if role == "dev":
         return (
             f"{label}'s developer. Implements issues assigned to {label}, claiming "
@@ -258,19 +321,60 @@ def build_roster(team: dict[str, Any]) -> dict[str, Any]:
             "daily_total_tokens": {member: int(daily) for member in members},
             "reservation_tokens": {member: reservation for member in members},
         }
+    bus_ch = str(team.get("bus_channel") or "").strip()
+    leaders = [
+        str(p["slack_user_id"])
+        for p in people
+        if str(p.get("role") or "").strip().lower() == "leader"
+    ]
+    member_uids = [
+        str(p["slack_user_id"])
+        for p in people
+        if str(p.get("role") or "").strip().lower() != "leader"
+    ]
+    has_team_sync = bool(
+        bus_ch
+        or team.get("proxy_agent")
+        or team.get("daily_digest")
+        or leaders
+    )
+    if has_team_sync:
+        team_block: dict[str, Any] = {
+            "leaders": leaders,
+            "members": member_uids,
+            "allow_team_dm": True,
+            "confirm_on_commitment": True,
+        }
+        if bus_ch:
+            team_block["bus_channel"] = bus_ch
+        if isinstance(team.get("daily_digest"), dict):
+            team_block["daily_digest"] = dict(team["daily_digest"])
+        elif team.get("proxy_agent"):
+            team_block["daily_digest"] = {
+                "enabled": True,
+                "member_time": "18:25",
+                "leader_time": "18:30",
+                "timezone": "Asia/Tokyo",
+                "attach_html": True,
+                "write_memory": True,
+            }
+        roster["team"] = team_block
     for person in people:
         for agent in hosted(team, person):
             user_id, bot_id = _ids(agent)
-            roster["agents"].append(
-                {
-                    "name": agent["name"],
-                    "slack_user_id": user_id,
-                    "slack_bot_id": bot_id,
-                    "owner": str(person["slack_user_id"]),
-                    "node_id": str(person["node_id"]),
-                    "card": agent["card"],
-                }
-            )
+            entry_out: dict[str, Any] = {
+                "name": agent["name"],
+                "slack_user_id": user_id,
+                "slack_bot_id": bot_id,
+                "owner": str(person["slack_user_id"]),
+                "node_id": str(person["node_id"]),
+                "card": agent["card"],
+            }
+            if agent.get("team_role"):
+                entry_out["team_role"] = agent["team_role"]
+            if agent.get("proxy"):
+                entry_out["proxy"] = True
+            roster["agents"].append(entry_out)
     return roster
 
 
@@ -314,10 +418,16 @@ def build_person_config(
         entry: dict[str, Any] = {
             "name": agent["name"],
             "runtime": agent["runtime"],
-            "persona": template.get("persona", ""),
+            "persona": agent.get("custom_persona") or template.get("persona", ""),
         }
-        if "allowed_tools" in template:
+        if "allowed_tools" in agent:
+            entry["allowed_tools"] = list(agent["allowed_tools"])
+        elif "allowed_tools" in template:
             entry["allowed_tools"] = list(template["allowed_tools"])
+        if agent.get("team_role"):
+            entry["team_role"] = agent["team_role"]
+        if agent.get("proxy"):
+            entry["proxy"] = True
         agents.append(entry)
     return {
         "roster": ROSTER_FILE,
@@ -456,7 +566,7 @@ def read_ids(
 def store_ids(team: dict[str, Any], key: str, found: dict[str, dict[str, str]]) -> None:
     """Put ids read by ``read_ids`` where team.yaml keeps them."""
     person = next(p for p in team["people"] if p["key"] == key)
-    for role in ROLES:
+    for role in (*ROLES, "proxy"):
         name = agent_name(key, role)
         if name in found:
             person.setdefault("ids", {})[role] = found[name]

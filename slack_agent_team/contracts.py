@@ -16,6 +16,14 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 RuntimeLifecycleMode = Literal["persistent_session", "per_turn"]
+TeamRole = Literal["leader", "member", ""]
+DmCallerRole = Literal["owner", "leader", "teammate"]
+LedgerEntryKind = Literal[
+    "agreement", "task", "info_exchange", "escalation", "bus_handoff"
+]
+LedgerEntryStatus = Literal[
+    "agreed", "done", "in_progress", "blocked", "pending_owner", "info"
+]
 AgentLifecycleState = Literal[
     "starting",
     "running_idle",
@@ -186,3 +194,124 @@ class ConstructedWakeBriefing:
         if self.held_draft_hint:
             sections.append(self.held_draft_hint)
         return "\n---\n".join(sections)
+
+
+@dataclass(frozen=True)
+class InteractionLedgerEntry:
+    """Structured record of one agent interaction for local memory & daily digests."""
+
+    entry_id: str
+    agent: str
+    owner: str
+    team_id: str
+    channel_id: str
+    thread_ts: str
+    kind: LedgerEntryKind
+    counterparty: str
+    summary: str
+    status: LedgerEntryStatus = "info"
+    needs_owner: bool = False
+    artifacts: tuple[str, ...] = ()
+    tools_used: tuple[str, ...] = ()
+    input_tokens: int = 0
+    duration_ms: int = 0
+    date_key: str = ""
+    created_at: float = 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "entry_id": self.entry_id,
+            "agent": self.agent,
+            "owner": self.owner,
+            "team_id": self.team_id,
+            "channel_id": self.channel_id,
+            "thread_ts": self.thread_ts,
+            "kind": self.kind,
+            "counterparty": self.counterparty,
+            "summary": self.summary,
+            "status": self.status,
+            "needs_owner": self.needs_owner,
+            "artifacts": list(self.artifacts),
+            "tools_used": list(self.tools_used),
+            "input_tokens": self.input_tokens,
+            "duration_ms": self.duration_ms,
+            "date_key": self.date_key,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True)
+class BusDispatchRequest:
+    """Agent-emitted cross-host dispatch directive targeting one peer over #agent-bus."""
+
+    target_agent_id: str
+    goal: str
+    task_id: str = ""
+    done_criteria: tuple[str, ...] = ()
+    correlation_id: str = ""
+
+
+@dataclass(frozen=True)
+class BusPendingCorrelation:
+    """Tracks an outbound #agent-bus dispatch back to its originating DM/thread."""
+
+    correlation_id: str
+    agent: str
+    target_agent_id: str
+    bus_channel_id: str
+    bus_thread_ts: str
+    origin_channel_id: str
+    origin_thread_ts: str
+    goal: str
+    status: Literal["pending", "completed", "timed_out"] = "pending"
+    created_at: float = 0.0
+    completed_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class OwnerApprovalDraft:
+    """Reply held for explicit owner approval before posting back to a teammate."""
+
+    draft_id: str
+    agent: str
+    owner_user_id: str
+    requester_user_id: str
+    target_channel_id: str
+    target_thread_ts: str
+    summary: str
+    draft_content: str = field(repr=False)
+    status: Literal["pending", "approved", "rejected"] = "pending"
+    created_at: float = 0.0
+    resolved_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class DailyRollup:
+    """Compact cross-host daily summary posted by a member proxy on #agent-bus."""
+
+    date_key: str
+    agent: str
+    owner: str
+    team_role: str = "member"
+    agreements: tuple[dict[str, object], ...] = ()
+    tasks: tuple[dict[str, object], ...] = ()
+    blockers: tuple[dict[str, object], ...] = ()
+    escalations: tuple[dict[str, object], ...] = ()
+    info_count: int = 0
+    total_tokens: int = 0
+    generated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "date_key": self.date_key,
+            "agent": self.agent,
+            "owner": self.owner,
+            "team_role": self.team_role,
+            "agreements": [dict(x) for x in self.agreements],
+            "tasks": [dict(x) for x in self.tasks],
+            "blockers": [dict(x) for x in self.blockers],
+            "escalations": [dict(x) for x in self.escalations],
+            "info_count": self.info_count,
+            "total_tokens": self.total_tokens,
+            "generated_at": self.generated_at,
+        }

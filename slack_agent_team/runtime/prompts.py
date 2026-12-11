@@ -73,6 +73,7 @@ def build_agent_system_prompt(
     execution_path: str = "",
     has_outbox: bool = False,
     issue_claim_tool_prefix: str = "",
+    team_sync: Any = None,
 ) -> str:
     """Compose the canonical system prompt for an agent turn."""
     base = (
@@ -146,6 +147,33 @@ def build_agent_system_prompt(
                 f"- 永続メモリ: 重要な設計判断・反復する落とし穴は `{mem_path}` "
                 "(80行以内・秘密情報厳禁) に簡潔に記録すると次セッション起動時に自動で引き継がれる。\n"
             )
+            if getattr(active_config, "memory_scope", "own") == "all":
+                mem_root = mem_path.parent.parent
+                base += (
+                    f"- 全エージェントメモリ参照 (`memory_scope: all`): 起動時に全ローカルエージェントの "
+                    f"`MEMORY.md` / `AGREEMENTS.md` / 最新日次レポート / チーム台帳が自動注入される。"
+                    f"さらに詳細な過去の経緯を調査するときは `{mem_root}` 配下の各エージェントの "
+                    "`MEMORY.md`・`AGREEMENTS.md`・`digests/*.md` およびリポジトリ直下の `MEMORY.md` を "
+                    "`Read` / `Glob` / `Grep` で直接調査できる。\n"
+                )
+    if active_config.skills == "all":
+        base += (
+            "- 全スキル調査 (`skills: all`): インストール済みの全ユーザー/プロジェクトスキルを `Skill` ツールで自由に呼び出せる。"
+            "コードベース調査・障害解析・レビュー・設計検討などでは関連スキルを積極的に活用して深く調査する。\n"
+        )
+    mcp_servers = getattr(active_config, "mcp_servers", None) or {}
+    if mcp_servers:
+        server_names = ", ".join(sorted(mcp_servers))
+        base += f"- 接続済み MCP サーバー: {server_names}\n"
+        if any(
+            "nowledge" in name.lower() or "nmem" in name.lower()
+            for name in mcp_servers
+        ):
+            base += (
+                "- Nowledge Mem 連携: 過去の設計判断・既知の不具合・調査履歴・作業手順を調べるときは、"
+                "Nowledge Mem の MCP ツール（`mem_fs` で recall/grep/stat/cat、`memory_search`、`thread_search`、`explore_graph`）を積極的に検索して活用する。"
+                "新しい永続知見を保存する前に必ず `memory_search` で重複確認し、トークンや秘密情報は絶対に保存しない。\n"
+            )
     if has_outbox and active_config.runtime != "openai":
         base += (
             "- 添付: 図や表が要る成果物（比較、設計の説明、指摘の多いレビューや QA の結果）は、"
@@ -153,12 +181,39 @@ def build_agent_system_prompt(
             "（1 ターン最大 5 件・各 10MB、html/png/jpg/gif/svg/pdf/md/txt/csv/json のみ）。"
             "秘密情報を含むファイルは置かない。\n"
         )
-        if HTML_REPORT_SKILL in (active_config.skills or ()):
+        if active_config.skills == "all" or HTML_REPORT_SKILL in (
+            active_config.skills or ()
+        ):
             base += (
                 f"- 報告ページ: 上記のような成果物は {HTML_REPORT_SKILL} スキルで 1 ページの HTML にし、"
                 '`--no-open -o "$SLACK_AGENT_OUTBOX/<短い英語名>.html"` を付けて render する。'
                 "Slack の本文には結論を 2〜3 行だけ書き、ページのパスは書かない。"
                 "普段のやり取り、短い返事、コードだけの返信ではページを作らない。\n"
+            )
+    if team_sync is not None and (
+        getattr(team_sync, "allow_team_dm", False)
+        or getattr(team_sync, "bus_channel", "")
+        or getattr(getattr(team_sync, "daily_digest", None), "enabled", False)
+    ):
+        role_label = str(getattr(active_config, "team_role", "") or "member")
+        base += (
+            f"チーム連携ルール（あなたの役割: {role_label}）:\n"
+            "- 合意事項・タスク進捗・ブロッカー・オーナー判断待ちが生じたターンでは、"
+            '返信末尾に独立した1行で `LEDGER {"kind":"agreement|task|info_exchange|escalation",'
+            '"counterparty":"<相手ID/名前>","summary":"1行要約",'
+            '"status":"agreed|done|in_progress|blocked|pending_owner|info","needs_owner":false}` '
+            "を出力できる（送信前に自動除去され日次レポートとローカル記憶に記録される）。\n"
+        )
+        if getattr(team_sync, "bus_channel", ""):
+            base += (
+                "- 他メンバーPC上のエージェントへ情報照会やタスク依頼を出すときは、"
+                '宛先ごとに1行 `BUS_DISPATCH {"target_agent_id":"<name>","goal":"...","task_id":"..."}` '
+                "を出力する（#agent-bus 経由で送信され、返信は自動で元のDMへ返る）。\n"
+            )
+        if getattr(team_sync, "confirm_on_commitment", True):
+            base += (
+                "- オーナー以外のメンバーから重要な約束・優先度変更・判断を求められた場合は勝手に確定せず、"
+                '独立1行で `OWNER_CONFIRM {"summary":"要点","draft":"確認後に送る返信案"}` を出力する。\n'
             )
     if active_repo:
         repo = str(active_repo)

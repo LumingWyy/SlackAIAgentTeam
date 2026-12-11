@@ -164,11 +164,13 @@ from slack_agent_team.config.loader import (
 from slack_agent_team.config import (
     AgentConfig,
     CredentialFreeConfig,
+    DailyDigestConfig,
     ExecutionConfig,
     ExecutionPlan,
     GlobalConfig,
     LogicalAgentConfig,
     Roster,
+    TeamSyncConfig,
     load_agents_config as _load_agents_config_impl,
     load_credential_free_config as _load_credential_free_config_impl,
     parse_agent_fields,
@@ -176,19 +178,54 @@ from slack_agent_team.config import (
     parse_global_config,
     scrub_openai_api_key_envs,
 )
-from slack_agent_team.contracts import AgentLifecycleSnapshot
+from slack_agent_team.contracts import (
+    AgentLifecycleSnapshot,
+    BusPendingCorrelation,
+    DailyRollup,
+)
 from slack_agent_team.coordination import (
     AgentLifecycleTracker,
+    BusCorrelationManager,
     HeldDraftStore,
+    InteractionLedgerStore,
+    OwnerApprovalManager,
     ReminderScheduler,
+    RollupRequestEnvelope,
     SeenFrontierRegistry,
+    build_dm_role_context_notice,
+    build_leader_daily_digest,
+    build_member_daily_digest,
+    current_date_key,
+    format_bus_handoff_message,
+    format_daily_rollup,
+    format_owner_approval_card,
+    format_rollup_request,
+    is_past_schedule_time,
+    is_team_dm_allowed,
+    parse_approve_command,
+    parse_bus_dispatches,
+    parse_daily_rollup,
+    parse_digest_command,
+    parse_ledger_envelopes,
+    parse_owner_confirm,
+    parse_reject_command,
     parse_reminder_envelopes,
+    parse_rollup_request,
+    parse_sync_command,
+    resolve_digest_date_arg,
+    resolve_dm_caller_role,
+    strip_bus_dispatches,
+    strip_ledger_envelopes,
+    strip_owner_confirm,
     strip_reminder_envelopes,
+    synthesize_entries_from_transcript_rows,
 )
 from slack_agent_team.memory import (
+    append_shared_agreement,
     build_constructed_wake_briefing,
     resolve_locale,
     synthesize_deterministic_briefing,
+    write_daily_digest_archive,
 )
 from slack_agent_team.oar import (
     RUNTIME_CAPABILITIES,
@@ -720,6 +757,15 @@ _CURRENT_EXECUTION_PLAN: ContextVar[ExecutionPlan | None] = ContextVar(
 # This turn's outbox directory: files the agent saves there are attached to
 # its Slack reply. Empty outside a Slack activation (e.g. patrol).
 _CURRENT_OUTBOX: ContextVar[str] = ContextVar("current_outbox", default="")
+# Per-turn posting metadata (trigger user, DM role, OAR tools, latency) passed
+# to _post_result without breaking 3-argument _post_result overrides.
+_CURRENT_POST_META: ContextVar[dict[str, Any] | None] = ContextVar(
+    "current_post_meta", default=None
+)
+
+
+def _active_post_meta() -> dict[str, Any]:
+    return _CURRENT_POST_META.get() or {}
 # The admission whose slot the current activation is running in; lets a
 # provider cooldown wait hand the slot back instead of sleeping on it.
 _HELD_RUNTIME_ADMISSION: ContextVar[RuntimeAdmission | None] = ContextVar(
@@ -771,6 +817,8 @@ class SlackAgent:
         turn_pacer: AdaptivePacer | None = None,
         provider_cooldowns: ProviderCooldownRegistry | None = None,
         issue_list_cache: IssueListCache | None = None,
+        team_sync: TeamSyncConfig | None = None,
+        peer_workspaces: Iterable[str] | None = None,
     ) -> None:
         self.cfg = cfg
         self.budget = budget
@@ -933,6 +981,21 @@ class SlackAgent:
         self.lifecycle = AgentLifecycleTracker(cfg.name)
         self.oar_kernels: dict[str, SessionKernel] = {}
         self.runner = AgentRunner(self)
+        # Trusted Leader + Member multi-host team coordination:
+        self.team_sync: TeamSyncConfig = team_sync or TeamSyncConfig()
+        self.ledger = InteractionLedgerStore(self._store)
+        self.owner_approvals = OwnerApprovalManager(self._store)
+        self.bus_correlations = BusCorrelationManager(self._store)
+        self._daily_rollups: dict[tuple[str, str], DailyRollup] = {}
+        self._owner_dm_channel_cache: dict[str, str] = {}
+        self._digest_ran_local: set[tuple[str, str]] = set()
+        self._peer_workspaces: tuple[str, ...] = tuple(
+            dict.fromkeys(
+                str(ws).strip()
+                for ws in (peer_workspaces or ())
+                if str(ws or "").strip()
+            )
+        )
 
     @property
     def name(self) -> str:
@@ -1378,11 +1441,58 @@ class SlackAgent:
             direct_message=direct_message,
         )
 
+    def _effective_team_leaders(self) -> set[str]:
+        return set(self.team_sync.leaders)
+
+    def _effective_team_members(self) -> set[str]:
+        members = set(self.team_sync.members)
+        for policy in self.projects_by_channel.values():
+            members.update(policy.member_user_ids)
+        for item in self.roster.entries():
+            if item.owner_user_id:
+                members.add(item.owner_user_id)
+        if self.cfg.owner:
+            members.add(self.cfg.owner)
+        return members
+
+    def _is_bus_channel(self, channel: str) -> bool:
+        return bool(
+            self.team_sync.bus_channel
+            and channel == self.team_sync.bus_channel
+        )
+
+    def _is_team_dm_allowed_for_user(self, user_id: str) -> bool:
+        return is_team_dm_allowed(
+            user_id,
+            allow_team_dm=self.team_sync.allow_team_dm,
+            agent_owner=self.cfg.owner,
+            team_leaders=self._effective_team_leaders(),
+            team_members=self._effective_team_members(),
+            allowed_humans=self.allowed_humans,
+        )
+
     def _allowed_humans_for(
-        self, policy: ProjectPolicy | None
+        self,
+        policy: ProjectPolicy | None,
+        *,
+        channel_type: str = "",
+        channel: str = "",
     ) -> tuple[set[str], bool]:
         """Return (ids, allow-empty-as-any) for sender/context classification."""
         if policy is None:
+            if (
+                channel_type == "im"
+                and self.team_sync.allow_team_dm
+            ) or self._is_bus_channel(channel):
+                team_ids = (
+                    self._effective_team_leaders()
+                    | self._effective_team_members()
+                    | self.admin_user_ids
+                )
+                if self.allowed_humans:
+                    team_ids &= self.allowed_humans
+                if team_ids:
+                    return team_ids, False
             if not self.allowed_humans:
                 return set(), True
             return set(self.allowed_humans) | self.admin_user_ids, False
@@ -1396,11 +1506,22 @@ class SlackAgent:
         return members, False
 
     def _project_allows_target(
-        self, policy: ProjectPolicy | None
+        self,
+        policy: ProjectPolicy | None,
+        *,
+        channel: str = "",
+        channel_type: str = "",
+        user_id: str = "",
     ) -> bool:
         if not self.projects_enabled:
             return True
-        return policy is not None and self.name in policy.agent_ids
+        if policy is not None and self.name in policy.agent_ids:
+            return True
+        if self._is_bus_channel(channel):
+            return True
+        if channel_type == "im" and self.team_sync.allow_team_dm:
+            return self._is_team_dm_allowed_for_user(user_id)
+        return False
 
     def patrol_access(
         self, channel: str | None = None
@@ -1439,6 +1560,17 @@ class SlackAgent:
         return policy.project_id if policy is not None else ""
 
     def _state_scope_for_thread(self, thread_key: str) -> str:
+        channel = thread_key.split(":", 1)[0]
+        if self.projects_enabled and is_direct_message(
+            channel=channel, channel_type=""
+        ):
+            return f"{self._team_state_scope()}|dm"
+        if (
+            self.projects_enabled
+            and self._is_bus_channel(channel)
+            and self._project_policy(channel) is None
+        ):
+            return f"{self._team_state_scope()}|bus"
         return self._state_scope(self._project_id_for_thread(thread_key))
 
     def persistence_identity_for_thread(
@@ -1484,11 +1616,19 @@ class SlackAgent:
         """scope -> project id for all state namespaces this runtime may use."""
         if not self.projects_enabled:
             return {self._state_scope(): ""}
-        return {
+        scopes = {
             self._state_scope(policy.project_id): policy.project_id
             for policy in self.projects_by_channel.values()
             if self.name in policy.agent_ids
         }
+        if self.team_sync.allow_team_dm:
+            scopes[f"{self._team_state_scope()}|dm"] = ""
+        if (
+            self.team_sync.bus_channel
+            and self._project_policy(self.team_sync.bus_channel) is None
+        ):
+            scopes[f"{self._team_state_scope()}|bus"] = ""
+        return scopes
 
     def _clear_persisted_sessions(
         self, github_repo: str | None | object = ...
@@ -1912,14 +2052,6 @@ class SlackAgent:
             return
 
         channel = event.get("channel", "")
-        policy = self._project_policy(channel)
-        if not self._project_allows_target(policy):
-            logger.debug(
-                "agent %s skip: channel/project boundary denied channel=%s",
-                self.name,
-                channel,
-            )
-            return
         ts = event.get("ts", "")
         thread_ts = event.get("thread_ts") or ts
         thread_key = f"{channel}:{thread_ts}"
@@ -1932,6 +2064,19 @@ class SlackAgent:
             )
             else raw_channel_type
         )
+        policy = self._project_policy(channel)
+        if not self._project_allows_target(
+            policy,
+            channel=channel,
+            channel_type=channel_type,
+            user_id=str(event.get("user") or ""),
+        ):
+            logger.debug(
+                "agent %s skip: channel/project boundary denied channel=%s",
+                self.name,
+                channel,
+            )
+            return
         configured_agent_names = (
             policy.agent_ids if policy is not None else None
         )
@@ -1941,7 +2086,9 @@ class SlackAgent:
             channel_type=channel_type,
             policy=policy,
         )
-        allowed_humans, allow_any_human = self._allowed_humans_for(policy)
+        allowed_humans, allow_any_human = self._allowed_humans_for(
+            policy, channel_type=channel_type, channel=channel
+        )
 
         # 2. Classify sender against agents currently present in the channel.
         sender = classify_sender(
@@ -1956,6 +2103,38 @@ class SlackAgent:
             caller_bot_ids=set(self.caller_bot_policies),
             allow_any_human=allow_any_human,
         )
+
+        # 2b. Zero-LLM #agent-bus protocol interceptors (DAILY_ROLLUP,
+        # ROLLUP_REQUEST, and correlated HANDOFF_RESULT relay back to DM).
+        if self._is_bus_channel(channel) and sender in {"peer", "self"}:
+            rollup = parse_daily_rollup(text)
+            if rollup is not None:
+                self._daily_rollups[(rollup.date_key, rollup.agent)] = rollup
+                return
+            rollup_req = parse_rollup_request(text)
+            if rollup_req is not None:
+                if (
+                    sender == "peer"
+                    and rollup_req.requester_agent != self.name
+                    and (
+                        self.cfg.proxy
+                        or self.cfg.team_role == "member"
+                    )
+                ):
+                    await self._publish_member_rollup(
+                        date_key=rollup_req.date_key,
+                        bus_thread_ts=thread_ts,
+                    )
+                return
+            if sender == "peer":
+                relayed = await self._maybe_relay_bus_reply(
+                    event=event,
+                    channel=channel,
+                    thread_ts=thread_ts,
+                    text=text,
+                )
+                if relayed:
+                    return
 
         # A valid structured envelope is the routing contract. Parse it before
         # looking at Slack mentions so incidental @s cannot become targets.
@@ -2078,7 +2257,10 @@ class SlackAgent:
         if cmd is not None:
             if routing_skip:
                 return
-            if sender in {"human", "peer"} and self.user_id in cmd[1]:
+            dm_implicit_target = channel_type == "im" and not cmd[1]
+            if sender in {"human", "peer"} and (
+                self.user_id in cmd[1] or dm_implicit_target
+            ):
                 await self._handle_command(
                     cmd[0],
                     event,
@@ -2565,6 +2747,189 @@ class SlackAgent:
                     f"runtime={self.cfg.runtime}, "
                     f"base_model={self.effective_model() or '(default)'}, "
                     f"base_effort={self.cfg.effort or '(default)'})"
+                ),
+                thread_ts=thread_ts,
+            )
+        elif command == "approve":
+            if not self._can_reset(event, sender, policy):
+                await say(
+                    text=f"⛔ {self.name}: !approve is restricted to the agent owner or admin.",
+                    thread_ts=thread_ts,
+                )
+                return
+            draft_id, override_text = parse_approve_command(
+                event.get("text", "")
+            )
+            if not draft_id:
+                await say(
+                    text="使い方: `!approve <draft_id> [修正後の返信テキスト]`",
+                    thread_ts=thread_ts,
+                )
+                return
+            draft = self.owner_approvals.resolve(draft_id, approved=True)
+            if draft is None or draft.agent != self.name:
+                await say(
+                    text=f"⚠️ 承認待ちドラフト `{draft_id}` が見つかりません。",
+                    thread_ts=thread_ts,
+                )
+                return
+            final_text = override_text or draft.draft_content
+            assert self.app is not None
+            post_kwargs: dict[str, Any] = {
+                "channel": draft.target_channel_id,
+                "text": final_text,
+            }
+            if draft.target_thread_ts:
+                post_kwargs["thread_ts"] = draft.target_thread_ts
+            await self.app.client.chat_postMessage(**post_kwargs)
+            date_key = current_date_key(self.team_sync.daily_digest.timezone)
+            self.ledger.record(
+                agent=self.name,
+                owner=self.cfg.owner,
+                team_id=self._transcript_team_id(),
+                channel_id=draft.target_channel_id,
+                thread_ts=draft.target_thread_ts,
+                kind="agreement",
+                counterparty=draft.requester_user_id or draft.target_channel_id,
+                summary=draft.summary or final_text[:160],
+                status="agreed",
+                needs_owner=False,
+                date_key=date_key,
+            )
+            if self.team_sync.daily_digest.write_memory and self.cfg.workspace:
+                append_shared_agreement(
+                    self.cfg.workspace,
+                    self.name,
+                    date_key=date_key,
+                    counterparty=draft.requester_user_id or "teammate",
+                    summary=draft.summary or final_text[:160],
+                )
+            await say(
+                text=f"✅ ドラフト `{draft.draft_id}` を承認し、相手へ送信しました。",
+                thread_ts=thread_ts,
+            )
+        elif command == "reject":
+            if not self._can_reset(event, sender, policy):
+                await say(
+                    text=f"⛔ {self.name}: !reject is restricted to the agent owner or admin.",
+                    thread_ts=thread_ts,
+                )
+                return
+            draft_id, reason = parse_reject_command(event.get("text", ""))
+            if not draft_id:
+                await say(
+                    text="使い方: `!reject <draft_id> [却下理由]`",
+                    thread_ts=thread_ts,
+                )
+                return
+            draft = self.owner_approvals.resolve(draft_id, approved=False)
+            if draft is None or draft.agent != self.name:
+                await say(
+                    text=f"⚠️ 承認待ちドラフト `{draft_id}` が見つかりません。",
+                    thread_ts=thread_ts,
+                )
+                return
+            if reason and self.app is not None:
+                post_kwargs = {
+                    "channel": draft.target_channel_id,
+                    "text": f"オーナー確認の結果、今回は対応を見送りました: {reason}",
+                }
+                if draft.target_thread_ts:
+                    post_kwargs["thread_ts"] = draft.target_thread_ts
+                await self.app.client.chat_postMessage(**post_kwargs)
+            await say(
+                text=f"🗑️ ドラフト `{draft.draft_id}` を却下しました。",
+                thread_ts=thread_ts,
+            )
+        elif command == "pending":
+            if not self._can_reset(event, sender, policy):
+                await say(
+                    text=f"⛔ {self.name}: !pending is restricted to the agent owner or admin.",
+                    thread_ts=thread_ts,
+                )
+                return
+            drafts = self.owner_approvals.list_pending(agent=self.name)
+            buses = self.bus_correlations.list_pending(agent=self.name)
+            parts: list[str] = []
+            if drafts:
+                parts.append(f"📝 *承認待ちドラフト ({len(drafts)})*")
+                for d in drafts:
+                    parts.append(
+                        f"• `{d.draft_id}` (<@{d.requester_user_id or 'teammate'}>): {d.summary}"
+                    )
+            if buses:
+                parts.append(f"📡 *#agent-bus 応答待ち ({len(buses)})*")
+                for b in buses:
+                    parts.append(
+                        f"• `{b.correlation_id}` → `{b.target_agent_id}` [{b.status}]: {b.goal[:100]}"
+                    )
+            if not parts:
+                parts.append(f"✨ {self.name}: 保留中の承認・バス連携はありません。")
+            await say(text="\n".join(parts), thread_ts=thread_ts)
+        elif command == "digest":
+            actor = str(event.get("user") or "")
+            is_digest_recipient = bool(
+                self.team_sync.daily_digest.recipient_user_id
+                and actor == self.team_sync.daily_digest.recipient_user_id
+            )
+            if not is_digest_recipient and not self._can_reset(
+                event, sender, policy
+            ):
+                await say(
+                    text=f"⛔ {self.name}: !digest is restricted to the agent owner or admin.",
+                    thread_ts=thread_ts,
+                )
+                return
+            requested_date = parse_digest_command(
+                event.get("text", ""),
+                tz_name=self.team_sync.daily_digest.timezone,
+            )
+            if requested_date == "invalid":
+                await say(
+                    text="使い方: `!digest [today|yesterday|YYYY-MM-DD]`",
+                    thread_ts=thread_ts,
+                )
+                return
+            await self.run_daily_digest(
+                date_key=requested_date or None,
+                manual=True,
+                reply_channel=channel,
+                reply_thread_ts=thread_ts,
+            )
+        elif command == "sync":
+            actor = str(event.get("user") or "")
+            is_leader_or_admin = (
+                actor in self._effective_team_leaders()
+                or self._can_reset(event, sender, policy)
+            )
+            if not is_leader_or_admin:
+                await say(
+                    text=f"⛔ {self.name}: !sync is restricted to team leaders or admins.",
+                    thread_ts=thread_ts,
+                )
+                return
+            if not self.team_sync.bus_channel or self.app is None:
+                await say(
+                    text=f"⚠️ {self.name}: `team.bus_channel` が設定されていません。",
+                    thread_ts=thread_ts,
+                )
+                return
+            note = parse_sync_command(event.get("text", ""))
+            date_key = current_date_key(self.team_sync.daily_digest.timezone)
+            req = RollupRequestEnvelope(
+                request_id=f"sync_{uuid.uuid4().hex[:8]}",
+                requester_agent=self.name,
+                date_key=date_key,
+                note=note or "Leader requested live team rollup",
+            )
+            await self.app.client.chat_postMessage(
+                channel=self.team_sync.bus_channel,
+                text=format_rollup_request(req),
+            )
+            await say(
+                text=(
+                    f"📡 `#agent-bus` へ全オンラインメンバーへの最新進捗ロールアップ要求 "
+                    f"(`{req.request_id}`) を送信しました。数秒後に `!digest` で集計できます。"
                 ),
                 thread_ts=thread_ts,
             )
@@ -3457,6 +3822,18 @@ class SlackAgent:
                     latest_handoff = parse_handoff(
                         str(latest_trigger.get("text") or "")
                     )
+                    turn_started_wall = time.monotonic()
+                    trigger_user_id = str(latest_trigger.get("user") or "")
+                    dm_caller_role = (
+                        resolve_dm_caller_role(
+                            trigger_user_id,
+                            agent_owner=self.cfg.owner,
+                            team_leaders=self._effective_team_leaders(),
+                            team_members=self._effective_team_members(),
+                        )
+                        if channel_type == "im"
+                        else None
+                    )
                     turn_ok = True
                     try:
                         if len(batch) == 1:
@@ -3528,11 +3905,52 @@ class SlackAgent:
                             prompt = (
                                 "\n".join(safety_notes) + "\n" + prompt
                             )
+                        if channel_type == "im" and (
+                            dm_caller_role is not None
+                            or self.team_sync.allow_team_dm
+                            or self.team_sync.bus_channel
+                        ):
+                            peer_proxies = {
+                                item.name: item.owner_user_id
+                                for item in self.roster.entries()
+                                if item.name != self.name
+                                and (item.proxy or item.team_role)
+                            }
+                            if not peer_proxies:
+                                peer_proxies = {
+                                    item.name: item.owner_user_id
+                                    for item in self.roster.entries()
+                                    if item.name != self.name
+                                }
+                            dm_notice = build_dm_role_context_notice(
+                                dm_caller_role or "owner",
+                                user_id=trigger_user_id or self.cfg.owner,
+                                agent_owner=self.cfg.owner,
+                                confirm_on_commitment=self.team_sync.confirm_on_commitment,
+                                bus_channel=self.team_sync.bus_channel,
+                                peer_proxies=peer_proxies,
+                            )
+                            prompt = dm_notice + "\n\n" + prompt
                         # Construct Raft-style Wake Briefing (MEMORY.md + summary + held draft)
                         if thread_key not in self.sessions:
                             held_draft = self.held_drafts.consume(
                                 self.name, thread_key
                             )
+                            mem_scope = str(
+                                getattr(active_config, "memory_scope", "own")
+                                or "own"
+                            )
+                            ledger_block = ""
+                            if mem_scope == "all":
+                                recent_ledger = self.ledger.list_entries(
+                                    agent=None, limit=30
+                                )
+                                if recent_ledger:
+                                    ledger_block = "\n".join(
+                                        f"- [{e.date_key}] ({e.agent} ↔ {e.counterparty or 'team'}, "
+                                        f"{e.kind}/{e.status}) {e.summary}"
+                                        for e in recent_ledger[-30:]
+                                    )
                             briefing = build_constructed_wake_briefing(
                                 agent_name=self.name,
                                 workspace=execution_plan.execution_path,
@@ -3545,6 +3963,13 @@ class SlackAgent:
                                 held_draft=held_draft,
                                 reply_language=active_config.reply_language,
                                 reason="cold_wake",
+                                memory_scope=mem_scope,
+                                extra_workspaces=(
+                                    self._peer_workspaces
+                                    if mem_scope == "all"
+                                    else ()
+                                ),
+                                ledger_block=ledger_block,
                             )
                             rendered_briefing = briefing.render(
                                 locale=resolve_locale(
@@ -3702,7 +4127,39 @@ class SlackAgent:
                                 or 0
                             ),
                         )
-                        await self._post_result(channel, thread_ts, result)
+                        turn_duration_ms = max(
+                            1, int((time.monotonic() - turn_started_wall) * 1000)
+                        )
+                        oar_kernel = self.oar_kernels.get(thread_key)
+                        turn_tools: tuple[str, ...] = ()
+                        if oar_kernel is not None:
+                            turn_tools = fold_session_view(
+                                oar_kernel.records(),
+                                session_id=oar_kernel.session_id,
+                            ).tool_activity.tools
+                        post_meta_token = _CURRENT_POST_META.set(
+                            {
+                                "trigger_user_id": trigger_user_id,
+                                "trigger_bot_id": latest_bot_id,
+                                "trigger_instruction": " ".join(
+                                    str(instruction or "").split()
+                                )[:140],
+                                "channel_type": channel_type,
+                                "dm_caller_role": dm_caller_role,
+                                "duration_ms": turn_duration_ms,
+                                "tools_used": turn_tools,
+                                "input_tokens": int(
+                                    (
+                                        self.thread_stats.get(thread_key) or {}
+                                    ).get("input_tokens")
+                                    or 0
+                                ),
+                            }
+                        )
+                        try:
+                            await self._post_result(channel, thread_ts, result)
+                        finally:
+                            _CURRENT_POST_META.reset(post_meta_token)
                         if turn_ok:
                             await self._attach_outbox(channel, thread_ts, outbox)
                     ok = turn_ok
@@ -3743,13 +4200,177 @@ class SlackAgent:
                 logger.exception("agent %s _activate failed", self.name)
 
     async def _post_result(
-        self, channel: str, thread_ts: str | None, result: str
+        self,
+        channel: str,
+        thread_ts: str | None,
+        result: str,
+        *,
+        trigger_user_id: str = "",
+        trigger_bot_id: str = "",
+        channel_type: str = "",
+        dm_caller_role: str | None = None,
+        duration_ms: int = 0,
+        tools_used: tuple[str, ...] = (),
+        input_tokens: int = 0,
     ) -> None:
         """Unified markdown delivery: split → chat_postMessage(markdown_text) → text fallback → mention repair.
 
         When thread_ts is None, post at channel top level (omit thread_ts).
         """
         assert self.app is not None
+        meta = _active_post_meta()
+        trigger_user_id = trigger_user_id or str(meta.get("trigger_user_id") or "")
+        trigger_bot_id = trigger_bot_id or str(meta.get("trigger_bot_id") or "")
+        channel_type = channel_type or str(meta.get("channel_type") or "")
+        if dm_caller_role is None:
+            dm_caller_role = meta.get("dm_caller_role")
+        duration_ms = duration_ms or int(meta.get("duration_ms") or 0)
+        tools_used = tools_used or tuple(meta.get("tools_used") or ())
+        input_tokens = input_tokens or int(meta.get("input_tokens") or 0)
+        date_key = current_date_key(self.team_sync.daily_digest.timezone)
+        default_counterparty = (
+            self.roster.name_of_bot_id(trigger_bot_id)
+            or trigger_bot_id
+            or trigger_user_id
+            or channel
+        )
+
+        # 1. Strip & record invisible LEDGER {...} directives
+        ledger_envelopes = parse_ledger_envelopes(result)
+        if ledger_envelopes:
+            result = strip_ledger_envelopes(result)
+            for item in ledger_envelopes:
+                cp = item.counterparty or default_counterparty
+                self.ledger.record(
+                    agent=self.name,
+                    owner=self.cfg.owner,
+                    team_id=self._transcript_team_id(),
+                    channel_id=channel,
+                    thread_ts=thread_ts or "",
+                    kind=item.kind,
+                    counterparty=cp,
+                    summary=item.summary,
+                    status=item.status,
+                    needs_owner=item.needs_owner,
+                    artifacts=item.artifacts,
+                    tools_used=tools_used,
+                    input_tokens=input_tokens,
+                    duration_ms=duration_ms,
+                    date_key=date_key,
+                )
+                if (
+                    (item.kind == "agreement" or item.status == "agreed")
+                    and self.team_sync.daily_digest.write_memory
+                    and self.cfg.workspace
+                ):
+                    append_shared_agreement(
+                        self.cfg.workspace,
+                        self.name,
+                        date_key=date_key,
+                        counterparty=cp,
+                        summary=item.summary,
+                    )
+
+        # 2. Strip & execute BUS_DISPATCH {...} directives onto #agent-bus
+        bus_dispatches = parse_bus_dispatches(result)
+        if bus_dispatches:
+            result = strip_bus_dispatches(result)
+            dispatch_notes = await self._handle_bus_dispatches(
+                bus_dispatches,
+                origin_channel=channel,
+                origin_thread_ts=thread_ts or "",
+            )
+            if dispatch_notes:
+                result = (
+                    (f"{result}\n\n" if result else "")
+                    + "\n".join(dispatch_notes)
+                )
+
+        # 3. Strip & hold OWNER_CONFIRM {...} drafts for owner sign-off in DM
+        confirm_env = parse_owner_confirm(result)
+        if confirm_env is not None:
+            result = strip_owner_confirm(result)
+            if (
+                self.team_sync.confirm_on_commitment
+                and self.cfg.owner
+                and dm_caller_role != "owner"
+            ):
+                draft = self.owner_approvals.create(
+                    agent=self.name,
+                    owner_user_id=self.cfg.owner,
+                    requester_user_id=trigger_user_id,
+                    target_channel_id=channel,
+                    target_thread_ts=thread_ts or "",
+                    summary=confirm_env.summary,
+                    draft_content=confirm_env.draft,
+                )
+                self.ledger.record(
+                    agent=self.name,
+                    owner=self.cfg.owner,
+                    team_id=self._transcript_team_id(),
+                    channel_id=channel,
+                    thread_ts=thread_ts or "",
+                    kind="escalation",
+                    counterparty=default_counterparty,
+                    summary=f"[待确认 {draft.draft_id}] {draft.summary}",
+                    status="pending_owner",
+                    needs_owner=True,
+                    tools_used=tools_used,
+                    input_tokens=input_tokens,
+                    duration_ms=duration_ms,
+                    date_key=date_key,
+                )
+                owner_dm = await self._open_user_dm(self.cfg.owner)
+                if owner_dm:
+                    await self.app.client.chat_postMessage(
+                        channel=owner_dm,
+                        text=format_owner_approval_card(draft),
+                    )
+                holding_notice = (
+                    confirm_env.requester_notice
+                    or "已收到你的请求并生成回复草稿提交给主人确认，确认后我会第一时间回复你。"
+                )
+                result = holding_notice
+            elif not result:
+                result = confirm_env.draft
+
+        # Fallback ledger capture when daily_digest or team DM/bus is enabled
+        if (
+            not ledger_envelopes
+            and confirm_env is None
+            and not bus_dispatches
+            and (
+                self.team_sync.daily_digest.enabled
+                or (channel_type == "im" and self.team_sync.allow_team_dm)
+                or self._is_bus_channel(channel)
+            )
+            and result.strip()
+        ):
+            req_preview = str(meta.get("trigger_instruction") or "").strip()
+            reply_lines = [
+                ln.strip() for ln in result.strip().splitlines() if ln.strip()
+            ]
+            reply_preview = " ".join(reply_lines[:2])[:220]
+            if req_preview:
+                combined_summary = f"问: {req_preview} → 答: {reply_preview}"
+            else:
+                combined_summary = reply_preview
+            self.ledger.record(
+                agent=self.name,
+                owner=self.cfg.owner
+                or self.team_sync.daily_digest.recipient_user_id,
+                team_id=self._transcript_team_id(),
+                channel_id=channel,
+                thread_ts=thread_ts or "",
+                kind="info_exchange",
+                counterparty=default_counterparty,
+                summary=combined_summary,
+                status="info",
+                tools_used=tools_used,
+                input_tokens=input_tokens,
+                duration_ms=duration_ms,
+                date_key=date_key,
+            )
         policy = self._project_policy(channel)
         configured_names = policy.agent_ids if policy is not None else None
         allowed_names = await self._channel_agent_names(
@@ -4488,9 +5109,17 @@ class SlackAgent:
             return result_text
         if runtime != "claude":
             raise RuntimeError(f"unsupported patrol runtime: {runtime}")
+        patrol_mcp_servers = copy.deepcopy(
+            getattr(routed_snapshot, "mcp_servers", None) or {}
+        )
+        patrol_allowed_tools = list(routed_snapshot.allowed_tools)
+        for server_name in patrol_mcp_servers:
+            wildcard = f"mcp__{server_name}__*"
+            if wildcard not in patrol_allowed_tools:
+                patrol_allowed_tools.append(wildcard)
         options = ClaudeAgentOptions(
             cwd=routed_snapshot.workspace,
-            allowed_tools=routed_snapshot.allowed_tools,
+            allowed_tools=patrol_allowed_tools,
             permission_mode="default",
             max_turns=routed_snapshot.max_turns,
             system_prompt=system_prompt,
@@ -4501,10 +5130,15 @@ class SlackAgent:
                 else None
             ),
             skills=(
-                list(routed_snapshot.skills)
-                if routed_snapshot.skills is not None
-                else None
+                "all"
+                if routed_snapshot.skills == "all"
+                else (
+                    list(routed_snapshot.skills)
+                    if routed_snapshot.skills is not None
+                    else None
+                )
             ),
+            mcp_servers=patrol_mcp_servers,
             disallowed_tools=list(AGENT_DISALLOWED_TOOLS),
             env=self._agent_env(),
         )
@@ -6046,9 +6680,17 @@ class SlackAgent:
             if execution_plan is not None
             else active_config.workspace
         )
+        turn_mcp_servers = copy.deepcopy(
+            getattr(active_config, "mcp_servers", None) or {}
+        )
+        turn_allowed_tools = list(active_config.allowed_tools)
+        for server_name in turn_mcp_servers:
+            wildcard = f"mcp__{server_name}__*"
+            if wildcard not in turn_allowed_tools:
+                turn_allowed_tools.append(wildcard)
         options = ClaudeAgentOptions(
             cwd=execution_path,
-            allowed_tools=list(active_config.allowed_tools),
+            allowed_tools=turn_allowed_tools,
             permission_mode="default",
             max_turns=active_config.max_turns,
             resume=self.sessions.get(thread_key),
@@ -6066,10 +6708,15 @@ class SlackAgent:
             model=active_config.claude_model or None,
             effort=self._claude_effort(active_config),
             skills=(
-                list(active_config.skills)
-                if active_config.skills is not None
-                else None
+                "all"
+                if active_config.skills == "all"
+                else (
+                    list(active_config.skills)
+                    if active_config.skills is not None
+                    else None
+                )
             ),
+            mcp_servers=turn_mcp_servers,
             disallowed_tools=list(AGENT_DISALLOWED_TOOLS),
             env=self._agent_env(execution_plan),
         )
@@ -6086,7 +6733,11 @@ class SlackAgent:
         try:
             async with asyncio.timeout(active_config.claude_timeout):
                 async for message in query(prompt=prompt, options=options):
-                    observe_claude_message(signals, message)
+                    observe_claude_message(
+                        signals,
+                        message,
+                        kernel=self.oar_kernels.get(thread_key),
+                    )
                     if (
                         isinstance(message, SystemMessage)
                         and message.subtype == "init"
@@ -6570,12 +7221,16 @@ class SlackAgent:
             "auto_routing_tiers",
             "required_inputs",
             "skills",
+            "memory_scope",
+            "mcp_servers",
         )
         optional_live_keys = {
             "auto_routing",
             "auto_routing_cache_policy",
             "auto_routing_tiers",
             "required_inputs",
+            "memory_scope",
+            "mcp_servers",
         }
         restart_keys = (
             "patrol_interval",
@@ -6960,6 +7615,16 @@ class SlackAgent:
             if fields[key] != getattr(self.cfg, key):
                 setattr(self.cfg, key, fields[key])
         if (
+            "memory_scope" in fields
+            and fields["memory_scope"] != self.cfg.memory_scope
+        ):
+            self.cfg.memory_scope = str(fields["memory_scope"] or "own")
+        if (
+            "mcp_servers" in fields
+            and fields["mcp_servers"] != self.cfg.mcp_servers
+        ):
+            self.cfg.mcp_servers = copy.deepcopy(fields["mcp_servers"] or {})
+        if (
             "auto_routing" in fields
             and bool(fields["auto_routing"]) != self.cfg.auto_routing
         ):
@@ -7108,6 +7773,21 @@ class SlackAgent:
             "seen_frontier": self.seen_frontiers.snapshot(agent=self.name),
             "held_drafts": self.held_drafts.snapshot(agent=self.name),
             "reminders": self.reminders.snapshot(agent=self.name),
+            "team_sync": {
+                "team_role": self.cfg.team_role,
+                "proxy": bool(self.cfg.proxy),
+                "allow_team_dm": bool(self.team_sync.allow_team_dm),
+                "bus_channel": self.team_sync.bus_channel,
+                "pending_approvals": len(
+                    self.owner_approvals.list_pending(agent=self.name)
+                ),
+                "pending_bus_correlations": len(
+                    self.bus_correlations.list_pending(agent=self.name)
+                ),
+                "daily_digest_enabled": bool(
+                    self.team_sync.daily_digest.enabled
+                ),
+            },
             "oar": {
                 "active_sessions": len(self.oar_kernels),
                 "capabilities": {
@@ -7173,6 +7853,461 @@ class SlackAgent:
                 finally:
                     self.reminders.complete(item.reminder_id)
 
+    async def _open_user_dm(self, user_id: str) -> str:
+        """Open (or return cached) 1:1 DM channel id for a Slack human user."""
+        uid = str(user_id or "").strip()
+        if not uid or self.app is None:
+            return ""
+        cached = self._owner_dm_channel_cache.get(uid)
+        if cached:
+            return cached
+        try:
+            resp = await self.app.client.conversations_open(users=uid)
+            ch = str((resp.get("channel") or {}).get("id") or "").strip()
+            if ch:
+                self._owner_dm_channel_cache[uid] = ch
+            return ch
+        except Exception:
+            logger.warning(
+                "agent %s conversations_open failed for user=%s",
+                self.name,
+                uid,
+                exc_info=True,
+            )
+            return ""
+
+    async def _handle_bus_dispatches(
+        self,
+        dispatches: list[Any],
+        *,
+        origin_channel: str,
+        origin_thread_ts: str,
+    ) -> list[str]:
+        """Post each BUS_DISPATCH as a single-target HANDOFF onto #agent-bus."""
+        assert self.app is not None
+        bus_channel = self.team_sync.bus_channel
+        if not bus_channel:
+            return [
+                "⚠️ `team.bus_channel` が未設定のため跨ノード配信できませんでした。"
+            ]
+        notes: list[str] = []
+        date_key = current_date_key(self.team_sync.daily_digest.timezone)
+        for item in dispatches:
+            target_uid = self.roster.user_id_of(item.target_agent_id)
+            if not target_uid:
+                notes.append(
+                    f"⚠️ 宛先エージェント `{item.target_agent_id}` がロスターに見つかりません。"
+                )
+                continue
+            corr_id = item.correlation_id or f"bus_{uuid.uuid4().hex[:10]}"
+            body = format_bus_handoff_message(
+                item,
+                target_user_id=target_uid,
+                correlation_id=corr_id,
+                sender_agent=self.name,
+            )
+            resp = await self.app.client.chat_postMessage(
+                channel=bus_channel,
+                text=body,
+            )
+            bus_ts = str(resp.get("ts") or "")
+            corr = self.bus_correlations.register(
+                agent=self.name,
+                target_agent_id=item.target_agent_id,
+                bus_channel_id=bus_channel,
+                bus_thread_ts=bus_ts,
+                origin_channel_id=origin_channel,
+                origin_thread_ts=origin_thread_ts,
+                goal=item.goal,
+                correlation_id=corr_id,
+            )
+            self.ledger.record(
+                agent=self.name,
+                owner=self.cfg.owner,
+                team_id=self._transcript_team_id(),
+                channel_id=bus_channel,
+                thread_ts=bus_ts,
+                kind="bus_handoff",
+                counterparty=item.target_agent_id,
+                summary=f"派发/询问 `{item.target_agent_id}`: {item.goal[:180]}",
+                status="in_progress",
+                date_key=date_key,
+            )
+            watcher = asyncio.create_task(
+                self._watch_bus_correlation_timeout(corr)
+            )
+            self._tasks.add(watcher)
+            watcher.add_done_callback(self._tasks.discard)
+            notes.append(
+                f"📡 `#agent-bus` 経由で `{item.target_agent_id}` へ送信しました (`{corr.correlation_id}`)"
+            )
+        return notes
+
+    async def _watch_bus_correlation_timeout(
+        self, corr: BusPendingCorrelation
+    ) -> None:
+        """Notify origin DM cleanly when a remote laptop does not reply in time."""
+        timeout = max(5, int(self.team_sync.bus_timeout_seconds or 90))
+        try:
+            await asyncio.sleep(timeout)
+        except asyncio.CancelledError:
+            return
+        if self._shutting_down or self.app is None:
+            return
+        latest = self.bus_correlations.get(corr.correlation_id)
+        if latest is None or latest.status != "pending":
+            return
+        self.bus_correlations.mark_status(
+            corr.correlation_id, status="timed_out"
+        )
+        post_kwargs: dict[str, Any] = {
+            "channel": corr.origin_channel_id,
+            "text": (
+                f"⏳ `{corr.target_agent_id}` 暂未响应（`{corr.correlation_id}`，"
+                "对方电脑可能离线或休眠）。对方上线回复后我会自动同步给你。"
+            ),
+        }
+        if corr.origin_thread_ts:
+            post_kwargs["thread_ts"] = corr.origin_thread_ts
+        try:
+            await self.app.client.chat_postMessage(**post_kwargs)
+        except Exception:
+            logger.warning(
+                "agent %s failed to post bus timeout notice corr=%s",
+                self.name,
+                corr.correlation_id,
+                exc_info=True,
+            )
+
+    async def _maybe_relay_bus_reply(
+        self,
+        *,
+        event: dict[str, Any],
+        channel: str,
+        thread_ts: str,
+        text: str,
+    ) -> bool:
+        """Correlate a peer reply on #agent-bus back to the originating DM."""
+        if self.app is None:
+            return False
+        receipt = parse_handoff_result(text)
+        corr: BusPendingCorrelation | None = None
+        if receipt is not None and receipt.task_id:
+            candidate = self.bus_correlations.get(receipt.task_id)
+            if (
+                candidate is not None
+                and candidate.agent == self.name
+                and candidate.status in {"pending", "timed_out"}
+            ):
+                corr = candidate
+        if corr is None:
+            corr = self.bus_correlations.find_by_bus_thread(
+                agent=self.name,
+                bus_channel_id=channel,
+                bus_thread_ts=thread_ts,
+            )
+        if corr is None:
+            return False
+        sender_bot = str(event.get("bot_id") or "")
+        peer_name = (
+            self.roster.name_of_bot_id(sender_bot)
+            or corr.target_agent_id
+        )
+        self.bus_correlations.mark_status(
+            corr.correlation_id, status="completed"
+        )
+        summary_text = (
+            receipt.summary
+            if receipt is not None and receipt.summary
+            else " ".join(text.strip().splitlines()[:3])[:400]
+        )
+        status_label = (
+            "done"
+            if (receipt is None or receipt.status == "completed")
+            else "blocked"
+        )
+        date_key = current_date_key(self.team_sync.daily_digest.timezone)
+        self.ledger.record(
+            agent=self.name,
+            owner=self.cfg.owner,
+            team_id=self._transcript_team_id(),
+            channel_id=channel,
+            thread_ts=thread_ts,
+            kind="bus_handoff",
+            counterparty=peer_name,
+            summary=f"`{peer_name}` 回复 ({corr.goal[:80]}): {summary_text}",
+            status=status_label,  # type: ignore[arg-type]
+            artifacts=receipt.artifacts if receipt is not None else (),
+            date_key=date_key,
+        )
+        post_kwargs: dict[str, Any] = {
+            "channel": corr.origin_channel_id,
+            "text": (
+                f"📩 收到 `{peer_name}` 的回复 (`{corr.correlation_id}`):\n"
+                f"{text.strip()[:2800]}"
+            ),
+        }
+        if corr.origin_thread_ts:
+            post_kwargs["thread_ts"] = corr.origin_thread_ts
+        await self.app.client.chat_postMessage(**post_kwargs)
+        return True
+
+    async def _publish_member_rollup(
+        self,
+        *,
+        date_key: str,
+        bus_thread_ts: str | None = None,
+    ) -> DailyRollup | None:
+        """Build and publish this agent's compact DAILY_ROLLUP onto #agent-bus."""
+        if not self.team_sync.bus_channel or self.app is None:
+            return None
+        entries = self.ledger.list_entries(agent=self.name, date_key=date_key)
+        pending = self.owner_approvals.list_pending(agent=self.name)
+        digest = build_member_daily_digest(
+            entries,
+            date_key=date_key,
+            agent_name=self.name,
+            owner_id=self.cfg.owner,
+            team_role=self.cfg.team_role or "member",
+            pending_approvals=pending,
+        )
+        self._daily_rollups[(date_key, self.name)] = digest.rollup
+        post_kwargs: dict[str, Any] = {
+            "channel": self.team_sync.bus_channel,
+            "text": format_daily_rollup(digest.rollup),
+        }
+        if bus_thread_ts:
+            post_kwargs["thread_ts"] = bus_thread_ts
+        await self.app.client.chat_postMessage(**post_kwargs)
+        return digest.rollup
+
+    def _collect_bus_rollups(self, date_key: str) -> list[DailyRollup]:
+        """Collect Member DAILY_ROLLUPs from live memory & local TranscriptStore."""
+        found: dict[str, DailyRollup] = {}
+        for (dk, agent_name), rollup in self._daily_rollups.items():
+            if dk == date_key and agent_name != self.name:
+                found[agent_name] = rollup
+        bus_ch = self.team_sync.bus_channel
+        if bus_ch and self._store is not None and self._store.enabled:
+            # Also scan any cached transcript records in memory for #agent-bus
+            team_id = self._transcript_team_id()
+            mem_map = getattr(self.transcript_store, "_threads", {})
+            for (t_id, ch_id, _ts), t_state in list(mem_map.items()):
+                if ch_id != bus_ch or (team_id and t_id and t_id != team_id):
+                    continue
+                for rec in getattr(t_state, "records", {}).values():
+                    r = parse_daily_rollup(str(rec.get("text") or ""))
+                    if (
+                        r is not None
+                        and r.date_key == date_key
+                        and r.agent != self.name
+                    ):
+                        prev = found.get(r.agent)
+                        if prev is None or r.generated_at >= prev.generated_at:
+                            found[r.agent] = r
+        return list(found.values())
+
+    async def _upload_digest_html(
+        self,
+        *,
+        channel: str,
+        thread_ts: str | None,
+        filename: str,
+        html_doc: str,
+        title: str,
+    ) -> None:
+        if self.app is None or not html_doc:
+            return
+        try:
+            kwargs: dict[str, Any] = {
+                "channel": channel,
+                "filename": filename,
+                "content": html_doc,
+                "title": title,
+            }
+            if thread_ts:
+                kwargs["thread_ts"] = thread_ts
+            await self.app.client.files_upload_v2(**kwargs)
+        except Exception:
+            logger.warning(
+                "agent %s digest HTML upload failed file=%s",
+                self.name,
+                filename,
+                exc_info=True,
+            )
+
+    def _expected_member_proxy_agents(self) -> list[str]:
+        proxies = [
+            item.name
+            for item in self.roster.entries()
+            if item.name != self.name
+            and (
+                (item.proxy and item.team_role != "leader")
+                or (
+                    not any(x.proxy for x in self.roster.entries())
+                    and item.team_role == "member"
+                )
+            )
+        ]
+        return sorted(set(proxies))
+
+    async def run_daily_digest(
+        self,
+        *,
+        date_key: str | None = None,
+        manual: bool = False,
+        reply_channel: str = "",
+        reply_thread_ts: str | None = None,
+    ) -> bool:
+        """Generate & deliver Member personal digest or Leader team digest."""
+        if self.app is None:
+            return False
+        dcfg = self.team_sync.daily_digest
+        resolved_date = date_key or current_date_key(dcfg.timezone)
+        is_leader = self.cfg.team_role == "leader"
+        kind = "leader" if is_leader else "member"
+
+        if not manual:
+            if (resolved_date, kind) in self._digest_ran_local:
+                return False
+            if self._store is not None and self._store.has_digest_run(
+                self.name, resolved_date, kind
+            ):
+                self._digest_ran_local.add((resolved_date, kind))
+                return False
+
+        recipient_uid = dcfg.recipient_user_id or self.cfg.owner
+        target_channel = reply_channel
+        if not target_channel and recipient_uid:
+            target_channel = await self._open_user_dm(recipient_uid)
+        if not target_channel:
+            return False
+
+        ledger_agent_filter = (
+            None if self.cfg.memory_scope == "all" else self.name
+        )
+        entries = self.ledger.list_entries(
+            agent=ledger_agent_filter, date_key=resolved_date
+        )
+        if (
+            not entries
+            and self._store is not None
+            and self._store.enabled
+            and hasattr(self._store, "list_historical_digest_rows")
+        ):
+            hist_rows = self._store.list_historical_digest_rows(
+                resolved_date,
+                tz_name=dcfg.timezone,
+                agent=ledger_agent_filter,
+            )
+            if hist_rows:
+                entries = synthesize_entries_from_transcript_rows(
+                    hist_rows,
+                    agent_name=self.name,
+                    owner_id=recipient_uid,
+                    date_key=resolved_date,
+                )
+        pending = self.owner_approvals.list_pending(agent=self.name)
+
+        if is_leader:
+            rollups = self._collect_bus_rollups(resolved_date)
+            expected = self._expected_member_proxy_agents()
+            out = build_leader_daily_digest(
+                entries,
+                rollups,
+                expected_member_agents=expected,
+                date_key=resolved_date,
+                agent_name=self.name,
+                owner_id=recipient_uid,
+                pending_approvals=pending,
+            )
+            slack_md = out.slack_markdown
+            archive_md = out.archive_markdown
+            html_doc = out.html_document
+            html_filename = f"team-digest-{resolved_date}.html"
+            html_title = f"Team Daily Digest {resolved_date}"
+        else:
+            out_m = build_member_daily_digest(
+                entries,
+                date_key=resolved_date,
+                agent_name=self.name,
+                owner_id=recipient_uid,
+                team_role=self.cfg.team_role or "member",
+                pending_approvals=pending,
+            )
+            slack_md = out_m.slack_markdown
+            archive_md = out_m.archive_markdown
+            html_doc = out_m.html_document
+            html_filename = f"digest-{self.name}-{resolved_date}.html"
+            html_title = f"Daily Digest ({self.name}) {resolved_date}"
+            # Publish compact DAILY_ROLLUP to #agent-bus so Leader can aggregate
+            if self.team_sync.bus_channel:
+                self._daily_rollups[(resolved_date, self.name)] = out_m.rollup
+                await self.app.client.chat_postMessage(
+                    channel=self.team_sync.bus_channel,
+                    text=format_daily_rollup(out_m.rollup),
+                )
+
+        post_kwargs: dict[str, Any] = {
+            "channel": target_channel,
+            "text": slack_md,
+        }
+        if reply_thread_ts:
+            post_kwargs["thread_ts"] = reply_thread_ts
+        await self.app.client.chat_postMessage(**post_kwargs)
+
+        if dcfg.attach_html:
+            await self._upload_digest_html(
+                channel=target_channel,
+                thread_ts=reply_thread_ts,
+                filename=html_filename,
+                html_doc=html_doc,
+                title=html_title,
+            )
+        if dcfg.write_memory and self.cfg.workspace:
+            write_daily_digest_archive(
+                self.cfg.workspace,
+                self.name,
+                date_key=resolved_date,
+                markdown_content=archive_md,
+            )
+        if not manual:
+            self._digest_ran_local.add((resolved_date, kind))
+            if self._store is not None:
+                self._store.mark_digest_run(self.name, resolved_date, kind)
+        return True
+
+    async def daily_digest_loop(self, poll_seconds: float = 30.0) -> None:
+        """Background scheduler firing Member & Leader daily digests once per day."""
+        while not self._shutting_down:
+            await asyncio.sleep(max(1.0, poll_seconds))
+            dcfg = self.team_sync.daily_digest
+            if (
+                not dcfg.enabled
+                or self.paused
+                or self._shutting_down
+                or self.app is None
+            ):
+                continue
+            # Only proxy agents (or agents with explicit team_role when no proxies exist) emit scheduled digests
+            any_proxy = any(item.proxy for item in self.roster.entries())
+            if any_proxy and not self.cfg.proxy:
+                continue
+            if not any_proxy and not self.cfg.team_role:
+                continue
+            is_leader = self.cfg.team_role == "leader"
+            sched_time = dcfg.leader_time if is_leader else dcfg.member_time
+            if not is_past_schedule_time(sched_time, dcfg.timezone):
+                continue
+            try:
+                await self.run_daily_digest(manual=False)
+            except Exception:
+                logger.warning(
+                    "agent %s daily_digest_loop failed",
+                    self.name,
+                    exc_info=True,
+                )
+
     def _peer_role_section(
         self,
         allowed_agent_names: set[str] | frozenset[str] | None = None,
@@ -7214,6 +8349,7 @@ class SlackAgent:
             execution_path=resolved_path,
             has_outbox=bool(_CURRENT_OUTBOX.get()),
             issue_claim_tool_prefix=ISSUE_CLAIM_TOOL_PREFIX,
+            team_sync=self.team_sync,
         )
 
 
@@ -8206,6 +9342,11 @@ async def main() -> None:
     # One patrol issue listing per repo + labels per minute for the node.
     issue_list_cache = IssueListCache()
     socket_gap_threshold = socket_gap_threshold_from_env()
+    all_local_workspaces = tuple(
+        dict.fromkeys(
+            str(c.workspace).strip() for c in configs if str(c.workspace or "").strip()
+        )
+    )
     agents = [
         SlackAgent(
             cfg,
@@ -8235,6 +9376,8 @@ async def main() -> None:
             turn_pacer=turn_pacer,
             provider_cooldowns=provider_cooldowns,
             issue_list_cache=issue_list_cache,
+            team_sync=gcfg.team_sync,
+            peer_workspaces=all_local_workspaces,
         )
         for cfg in configs
     ]
@@ -8261,8 +9404,39 @@ async def main() -> None:
             node_id=a.cfg.node_id,
             card=effective_card(a.cfg.persona, a.cfg.card),
             local=True,
+            team_role=a.cfg.team_role,
+            proxy=a.cfg.proxy,
         )
         a.register_handlers()
+
+    if "--send-digest" in sys.argv:
+        idx = sys.argv.index("--send-digest")
+        raw_arg = (
+            sys.argv[idx + 1]
+            if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-")
+            else "yesterday"
+        )
+        tz_name = gcfg.team_sync.daily_digest.timezone
+        resolved_date = resolve_digest_date_arg(raw_arg, tz_name=tz_name)
+        if resolved_date == "invalid":
+            raise SystemExit(
+                f"invalid --send-digest date {raw_arg!r}; use today, yesterday, or YYYY-MM-DD"
+            )
+        targets = [a for a in agents if a.cfg.proxy] or agents[:1]
+        try:
+            for target in targets:
+                sent = await target.run_daily_digest(
+                    date_key=resolved_date, manual=True
+                )
+                logger.info(
+                    "one-shot digest agent=%s date=%s sent=%s",
+                    target.name,
+                    resolved_date,
+                    sent,
+                )
+        finally:
+            await close_slack_connections([], agents)
+        return
 
     # Restore only after auth_test: the Slack team id is the persistence scope.
     if store is not None and store.enabled:
@@ -8346,6 +9520,7 @@ async def main() -> None:
             *[a.patrol_loop() for a in patrol_agents],
             *[a.slack_identity_loop() for a in agents],
             *[a.reminder_loop() for a in agents],
+            *[a.daily_digest_loop() for a in agents],
             watch_live_coverage(
                 handlers,
                 transcript_store,

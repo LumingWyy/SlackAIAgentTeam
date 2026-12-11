@@ -11,11 +11,13 @@ from slack_agent_team.config.loader import (
 from slack_agent_team.config.models import (
     AgentConfig,
     CredentialFreeConfig,
+    DailyDigestConfig,
     ExecutionConfig,
     ExecutionPlan,
     GlobalConfig,
     LogicalAgentConfig,
     Roster,
+    TeamSyncConfig,
 )
 from slack_agent_team.config.open_team_format import (
     OTF_API_VERSION,
@@ -29,6 +31,7 @@ from slack_agent_team.config.open_team_format import (
 __all__ = [
     "AgentConfig",
     "CredentialFreeConfig",
+    "DailyDigestConfig",
     "ExecutionConfig",
     "ExecutionPlan",
     "GlobalConfig",
@@ -37,6 +40,7 @@ __all__ = [
     "OpenTeamFormatError",
     "OpenTeamValidationResult",
     "Roster",
+    "TeamSyncConfig",
     "export_agents_config_to_open_team",
     "import_open_team_to_agents_config",
     "load_agents_config",

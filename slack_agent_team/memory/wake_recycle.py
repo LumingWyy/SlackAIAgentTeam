@@ -15,7 +15,7 @@ Modeled on Raft's ``wakeSessionRecycle.ts`` (Constructed Initial Context):
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from slack_agent_team.contracts import ConstructedWakeBriefing, HeldDraft
@@ -129,21 +129,34 @@ def build_constructed_wake_briefing(
     held_draft: HeldDraft | None = None,
     reply_language: str = "日本語",
     reason: str = "cold_wake",
-    memory_max_chars: int = DEFAULT_MEMORY_STARTUP_MAX_CHARS,
-    memory_max_lines: int = DEFAULT_MEMORY_STARTUP_MAX_LINES,
+    memory_max_chars: int | None = None,
+    memory_max_lines: int | None = None,
+    memory_scope: str = "own",
+    extra_workspaces: Iterable[str] = (),
+    ledger_block: str = "",
 ) -> ConstructedWakeBriefing:
     """Compose Raft-style Constructed Initial Context for a fresh wake."""
     locale = resolve_locale(reply_language)
+    include_all = str(memory_scope or "own").strip().lower() == "all"
     memory_block = (
         read_startup_memory_block(
             workspace,
             agent_name,
             max_chars=memory_max_chars,
             max_lines=memory_max_lines,
+            include_all_agents=include_all,
+            extra_workspaces=extra_workspaces,
         )
         if supports_local_tools and workspace
         else ""
     )
+    clean_ledger = redact_memory_secrets(ledger_block).strip()
+    if clean_ledger:
+        memory_block = (
+            f"{memory_block}\n\n[team interaction ledger]\n{clean_ledger}"
+            if memory_block
+            else f"[team interaction ledger]\n{clean_ledger}"
+        )
     summary_block = redact_memory_secrets(summary).strip()
     draft_hint = format_held_draft_hint(held_draft, locale=locale)
     total_chars = len(memory_block) + len(summary_block) + len(draft_hint)
