@@ -613,9 +613,11 @@ a busy agent's runtime/workspace/repository snapshot is deferred in full, with
 the newest reload replacing any older pending snapshot. It is consumed after
 all running or queued Slack/patrol work exits, including error and cancellation.
 The exact `(realpath workspace, repository)` pair is preflighted before a
-repository/workspace snapshot becomes active. Failure keeps the complete old
-config and sessions. `/reload` reports `applied`, `deferred`, `skipped`,
-`restart_required`, and `failed` per agent; `/state` exposes pending state.
+repository/workspace snapshot becomes active. A failed preflight (for example a
+non-git workspace) is only a notice: the config still applies with GitHub
+collaboration disabled for that agent, as at startup. `/reload` reports
+`applied`, `deferred`, `skipped`, `restart_required`, and `failed` per agent,
+plus `warnings` for such notices; `/state` exposes pending state.
 Agent additions/removals, token-variable changes, identity/node/project
 changes, and patrol scheduling changes still require a process restart.
 
@@ -765,8 +767,8 @@ agents:
     github_repo: ""             # explicit GitHub disable
 ```
 
-Repository/workspace changes are hot-applied only after target preflight (or
-deferred until idle). Restart after changing patrol interval/channel. Logs and
+Repository/workspace changes are hot-applied after target preflight (or
+deferred until idle); a failed preflight applies them without GitHub and warns. Restart after changing patrol interval/channel. Logs and
 `/state` show active repository, pending config, and patrol state.
 
 ### External Agent Gateway (Hexagonal Architecture: Slack, Google A2A & MCP)

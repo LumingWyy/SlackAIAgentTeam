@@ -6752,23 +6752,16 @@ class SlackAgent:
         async with self._pending_config_lock:
             if self._pending_config is not pending:
                 return None
-            if error is not None:
-                result = {
-                    "agent": self.name,
-                    "version": pending.version,
-                    "status": "failed",
-                    "error": error,
-                }
-                self._pending_config = None
-                self._last_config_result = dict(result)
-                return result
 
             # A turn may have entered while the async GitHub check ran.
             if self.is_busy():
                 return None
             try:
+                # A failed GitHub target only disables collaboration, as at startup.
                 changed, restart = self.apply_config(
-                    fields, github_preflighted=True
+                    fields,
+                    github_preflighted=True,
+                    github_disabled=error is not None,
                 )
             except (ValueError, RuntimeError) as exc:
                 result = {
@@ -6785,6 +6778,16 @@ class SlackAgent:
                     "applied": changed,
                     "restart_required": restart,
                 }
+                if error is not None:
+                    result["warnings"] = [f"GitHub disabled: {error}"]
+                    logger.warning(
+                        "⚠ agent %s config applied without GitHub "
+                        "(workspace=%s repo=%s): %s",
+                        self.name,
+                        fields["workspace"],
+                        target_repo,
+                        error,
+                    )
             if self._pending_config is pending:
                 self._pending_config = None
                 self._last_config_result = dict(result)
@@ -6795,6 +6798,7 @@ class SlackAgent:
         fields: dict[str, Any],
         *,
         github_preflighted: bool = False,
+        github_disabled: bool = False,
     ) -> tuple[list[str], list[str]]:
         """Apply reloaded agents.yaml fields (parse_agent_fields output) to the live agent.
 
@@ -6875,7 +6879,11 @@ class SlackAgent:
             fields.get("github_repo") != self.cfg.github_repo
         )
         old_active_repo = self.github_repo
-        active_repo_changed = fields.get("github_repo") != self.github_repo
+        # Keep the configured repo but leave GitHub inactive when preflight failed.
+        target_active_repo = (
+            None if github_disabled else fields.get("github_repo")
+        )
+        active_repo_changed = target_active_repo != self.github_repo
         if (
             execution_environment_changed or worktree_cap_changed
         ) and self.is_busy():
@@ -6910,7 +6918,7 @@ class SlackAgent:
         if desired_repo_changed:
             self.cfg.github_repo = fields.get("github_repo")
         if active_repo_changed:
-            self.github_repo = fields.get("github_repo")
+            self.github_repo = target_active_repo
         if execution_environment_changed or active_repo_changed:
             self._config_gen += 1
             self.sessions.clear()
@@ -7260,6 +7268,10 @@ def merge_pending_config_result(
         if restart:
             report["restart_required"][name] = restart
             entry["restart_required"] = restart
+        warnings = list(result.get("warnings") or [])
+        if warnings:
+            report.setdefault("warnings", {})[name] = warnings
+            entry["warnings"] = warnings
     elif status == "failed":
         error = str(result.get("error") or "deferred config failed")
         report["failed"][name] = [error]

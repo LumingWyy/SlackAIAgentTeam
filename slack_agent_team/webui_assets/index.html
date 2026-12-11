@@ -1196,7 +1196,7 @@ const I18N={
    'rt.confirm':'将 {n} 的 runtime 切换为 {r}。 现有会话将被丢弃。确定吗？','toast.rt':'✓ {n} runtime → {r}',
    'rs.confirm':'重启 {n} 的会话。 进行中的会话上下文将被丢弃，以新模型重开。','toast.rs':'↻ {n} 重启（丢弃 {c} 个会话）',
    'toast.fail':'操作失败','def.as':'— 既定（{m}）—','def.plain':'— 既定 —',
-   'cfg.title':'团队构成','cfg.sub':'编辑 agents.yaml 与 .env；保存时自动热加载到运行中的 multi_app（新增/删除 agent 需重启）。','cfg.reloaded':'✓ 已保存并同步到运行中的 multi_app','cfg.deferred':'已保存；agent 空闲后自动应用','cfg.failed':'已保存，但运行配置应用失败','cfg.pending':'配置待应用',
+   'cfg.title':'团队构成','cfg.sub':'编辑 agents.yaml 与 .env；保存时自动热加载到运行中的 multi_app（新增/删除 agent 需重启）。','cfg.reloaded':'✓ 已保存并同步到运行中的 multi_app','cfg.deferred':'已保存；agent 空闲后自动应用','cfg.failed':'已保存，但运行配置应用失败','cfg.pending':'配置待应用','cfg.ghoff':'⚠ 已应用，但未联动 GitHub（仅提醒）',
    'cfg.newagent':'新增 agent','cfg.name':'name','cfg.workspace':'workspace','cfg.persona':'persona（自己的行为约束）',
    'cfg.card':'card（队友接口卡）','cfg.cardhint':'给队友看的接口卡：何时找我 / handoff 带什么 / 我交付什么 / 什么别找我。留空则用 persona 首行','cfg.cardlong':'建议 ≤400 字符 / 6 行（仅警告，不阻止保存）',
    'cfg.save':'保存','cfg.setup':'设置','cfg.retoken':'重设 token','cfg.required':'必需','cfg.optional':'可选',
@@ -1268,7 +1268,7 @@ const I18N={
    'rt.confirm':'{n} の runtime を {r} に切り替えます。 既存セッションは破棄されます。よろしいですか？','toast.rt':'✓ {n} runtime → {r}',
    'rs.confirm':'{n} のセッションを再起動します。 進行中の会話コンテキストは破棄され、新モデルで開始します。','toast.rs':'↻ {n} を再起動（{c} セッション破棄）',
    'toast.fail':'操作に失敗しました','def.as':'— 既定（{m}）—','def.plain':'— 既定 —',
-   'cfg.title':'チーム構成','cfg.sub':'agents.yaml と .env の編集。保存すると稼働中の multi_app に自動反映されます（agent の追加/削除は再起動が必要）。','cfg.reloaded':'✓ 保存し、稼働中の multi_app へ反映しました','cfg.deferred':'保存済み。agent が待機状態になったら自動適用します','cfg.failed':'保存済みですが、稼働設定の適用に失敗しました','cfg.pending':'設定適用待ち',
+   'cfg.title':'チーム構成','cfg.sub':'agents.yaml と .env の編集。保存すると稼働中の multi_app に自動反映されます（agent の追加/削除は再起動が必要）。','cfg.reloaded':'✓ 保存し、稼働中の multi_app へ反映しました','cfg.deferred':'保存済み。agent が待機状態になったら自動適用します','cfg.failed':'保存済みですが、稼働設定の適用に失敗しました','cfg.pending':'設定適用待ち','cfg.ghoff':'⚠ 反映済み。GitHub 連携は無効です（注意のみ）',
    'cfg.newagent':'新しいエージェント','cfg.name':'name','cfg.workspace':'workspace','cfg.persona':'persona（自分向けの行動制約）',
    'cfg.card':'card（仲間向けカード）','cfg.cardhint':'仲間向けの窓口：いつ呼ぶか / handoff に何を含めるか / 何を返すか / 何は扱わないか。空なら persona 1行目','cfg.cardlong':'目安 ≤400 文字 / 6 行（警告のみ、保存は可）',
    'cfg.save':'保存','cfg.setup':'セットアップ','cfg.retoken':'token 再設定','cfg.required':'必須','cfg.optional':'任意',
@@ -1340,7 +1340,7 @@ const I18N={
    'rt.confirm':'Switch {n} runtime to {r}. Existing sessions will be discarded. Continue?','toast.rt':'✓ {n} runtime → {r}',
    'rs.confirm':'Restart {n}’s sessions. In-flight context is discarded; it reopens on the new model.','toast.rs':'↻ {n} restarted ({c} sessions cleared)',
    'toast.fail':'failed','def.as':'— default ({m}) —','def.plain':'— default —',
-   'cfg.title':'Team','cfg.sub':'Edit agents.yaml and .env; saves hot-reload into the running multi_app (adding/removing agents needs a restart).','cfg.reloaded':'✓ Saved and applied to the running multi_app','cfg.deferred':'Saved; applies automatically when the agent is idle','cfg.failed':'Saved, but applying the live config failed','cfg.pending':'config pending',
+   'cfg.title':'Team','cfg.sub':'Edit agents.yaml and .env; saves hot-reload into the running multi_app (adding/removing agents needs a restart).','cfg.reloaded':'✓ Saved and applied to the running multi_app','cfg.deferred':'Saved; applies automatically when the agent is idle','cfg.failed':'Saved, but applying the live config failed','cfg.pending':'config pending','cfg.ghoff':'⚠ Applied without GitHub collaboration (notice only)',
    'cfg.newagent':'New agent','cfg.name':'name','cfg.workspace':'workspace','cfg.persona':'persona (self-facing behaviour constraints)',
    'cfg.card':'card (teammate interface)','cfg.cardhint':'For teammates: when to call me / what to hand off / what I deliver / what not to ask. Empty = persona first line','cfg.cardlong':'Prefer ≤400 chars / 6 lines (warning only; save still works)',
    'cfg.save':'Save','cfg.setup':'Set up','cfg.retoken':'Reset tokens','cfg.required':'required','cfg.optional':'optional',
@@ -2735,6 +2735,7 @@ function savedMsg(r,n){const rl=r.reload||{};
   const ar=((rl.agents||{})[n]||{});
   if(rl.ok&&(ar.failed||[]).length)return t('cfg.failed')+': '+ar.failed.join(', ');
   if(rl.ok&&(ar.deferred||[]).length)return t('cfg.deferred');
+  if(rl.ok&&(ar.warnings||[]).length)return t('cfg.ghoff')+': '+ar.warnings.join(', ');
   if(rl.ok&&!(rl.skipped_new||[]).includes(n)&&!(ar.restart_required||[]).length
     &&!(rl.global_restart_required||[]).length)return t('cfg.reloaded');
   if((rl.global_restart_required||[]).includes('worktree_root')
